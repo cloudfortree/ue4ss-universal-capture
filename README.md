@@ -4,7 +4,7 @@
 
 # UECapture
 
-**Universal Pure-C++ UE4SS Deterministic Video & Sample-Exact Audio Capture Plugin for Unreal Engine (`UE 4.07 – 5.8+`)**
+**Universal Pure-C++ RE-UE4SS Mod for Deterministic Video & Sample-Exact Audio Capture in Unreal Engine (`UE 4.07 – 5.8+`)**
 
 <p>
   <a href="README.md"><strong>English</strong></a> &nbsp;|&nbsp;
@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/License-GPL--3.0-111111?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0 License" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-111111?style=flat-square" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Engine-UE%204.07%20--%205.8%2B-111111?style=flat-square&logo=unrealengine&logoColor=white" alt="Unreal Engine 4.07 - 5.8+" />
-  <img src="https://img.shields.io/badge/Host-RE--UE4SS%20v3%20%2F%20v4-111111?style=flat-square" alt="RE-UE4SS v3 / v4" />
+  <img src="https://img.shields.io/badge/Loader-RE--UE4SS%20%2F%20Proxy%20DLL-111111?style=flat-square" alt="RE-UE4SS or Proxy DLL Loader" />
   <img src="https://img.shields.io/badge/Graphics-D3D12%20%2F%20D3D11%20Zero--Copy-111111?style=flat-square" alt="D3D12 / D3D11 Zero-Copy" />
 </p>
 
@@ -23,23 +23,22 @@
 
 ---
 
+> [!IMPORTANT]
+> **In-Process Mod / DLL Loader Required**: **UECapture is an in-process pure C++ DLL (`Mods/UECapture/dlls/main.dll`)**, not a standalone desktop `.exe` recorder. It is **best loaded into the target Unreal Engine game via [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS)** (a **16-slot UE4SS v3 dev/experimental or v4.0+ build** is recommended for full `Level 2` slow-render, camera, and Sequencer control; official 10-slot UE4SS `v3.0.1` loads in `Level 1` SwapChain-only mode), **or via another custom plugin / proxy DLL with equivalent in-process loading capability** (since `main.dll` has no static `UE4SS.dll` import dependency and exports standalone C entry points `uecap_initialize` / `uecap_shutdown` / `uecap_command_json` / `uecap_notify_game_tick`). Once loaded, drive captures with `host/uecap_agent.py` or Named Pipe JSON RPC.
+
 > **Capture native 4K (or higher) max-quality, arbitrary-FPS Unreal Engine footage even on a laptop or mid-range GPU — as long as your VRAM fits the scene — or accelerate lightweight batch captures at 3×–4× real-time speed.**
 
-**UECapture** is a single-binary, zero-engine-header-coupling pure C++ [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) Mod (`Mods/UECapture/dlls/main.dll`) paired with a Python automation controller (`host/uecap_agent.py`) and Win32 Named Pipe JSON RPC (`\\.\pipe\ue4ss_capture_<PID>`). Unlike external screen recorders that passively sample whatever your GPU can render in real time, UECapture hooks inside the Unreal process to lock `1 GameThread Tick = 1 RHI Present = Exact Virtual Audio Samples`, turning shipped UE4/UE5 games into deterministic, offline-grade capture pipelines without source code or debug symbols.
-
-<div align="center">
-  <img src="docs/assets/time-dilation-en.svg" width="960" alt="UECapture Deterministic Slow-Render and Fast-Render Time Dilation" />
-</div>
+Unlike external screen recorders that passively sample whatever your GPU can render in real time, **UECapture** runs in-process inside UE4/UE5 games (typically via RE-UE4SS, or an equivalent custom loader / proxy DLL) to lock `1 GameThread Tick = 1 RHI Present = Exact Virtual Audio Samples`, turning shipped games into deterministic, offline-grade capture pipelines without source code or debug symbols.
 
 ---
 
 ## Table of Contents
 
+- [Quick Start & Installation (RE-UE4SS / Custom Loader)](#quick-start--installation-re-ue4ss--custom-loader)
 - [Core Capabilities & Highlights](#core-capabilities--highlights)
 - [Architecture Overview](#architecture-overview)
 - [Problems UECapture Solves](#problems-uecapture-solves)
 - [Current Limitations & Unsolved Problems](#current-limitations--unsolved-problems)
-- [Quick Start & Deployment](#quick-start--deployment)
 - [Usage & Invocation Recipes](#usage--invocation-recipes)
 - [Direct Named Pipe JSON RPC](#direct-named-pipe-json-rpc)
 - [Building from Source & Verification](#building-from-source--verification)
@@ -47,7 +46,60 @@
 
 ---
 
+## Quick Start & Installation (RE-UE4SS / Custom Loader)
+
+### 1. Prerequisites
+- **OS**: Windows 10/11 x64 (`Build 20348+` recommended for `Tier 3` Process-Tree Loopback)
+- **In-Process Loader (RE-UE4SS Recommended, or Custom Plugin / Proxy DLL)**:
+  - **Recommended (`Level 2`, full features)**: Install a 16-slot [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v3 dev/experimental or **v4.0+** build into the target game — enables GameThread slow-render/fast-render lockstep, CVar control, HUD/fade toggles, Camera, and Sequencer reflection.
+  - **Compatible fallback (`Level 1`, video/audio capture)**: Official 10-slot RE-UE4SS `v3.0.1` loads in `Level 1` mode (DXGI SwapChain video & audio capture without GameThread reflection).
+  - **Alternative custom loader / proxy DLL**: Because `Mods/UECapture/dlls/main.dll` has no static `UE4SS.dll` import coupling, any custom in-process plugin or proxy DLL with equivalent loading capability can `LoadLibraryW` it and call `uecap_initialize` / `uecap_command_json` / `uecap_shutdown` (and optionally `uecap_notify_game_tick` if driving engine ticks externally).
+- **Python**: Python `3.10+` (for `host/uecap_agent.py` CLI and `deploy.ps1` offline PE ABI preflight)
+- **FFmpeg**: `ffmpeg.exe` and `ffprobe.exe` on `PATH` (or set `UECAP_FFMPEG_PATH` pointing to `ffmpeg.exe`) — used for audio muxing, non-NVENC fallback encoding, and output verification
+- **GPU**: NVIDIA GPU with NVENC API 12.2+ for In-VRAM Zero-Copy (AMD/Intel/older drivers automatically fall back to AMF / QSV / Media Foundation / CPU)
+
+### 2. Deploy UECapture into Your Game's UE4SS Folder
+
+#### Option A — 1-Command Transactional Deployment (Recommended)
+Run `deploy.ps1` pointing to either your game's root folder or its `ue4ss` directory:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "C:\Games\MyUE5Game"
+```
+
+What `deploy.ps1` does automatically:
+1. Locates the game's `Binaries\Win64\ue4ss` (or flat `Binaries\Win64`) UE4SS installation.
+2. Runs a **read-only offline PE ABI preflight** against the target `UE4SS.dll` (`uecap_verify_ue4ss_pe_abi`), reporting whether the host runs in `Level 2` (16-slot) or `Level 1` (10-slot) and refusing incompatible `UE4SS.dll` binaries unless `-Force` is specified.
+3. Atomically copies `Mods\UECapture\dlls\main.dll` and `Mods\UECapture\enabled.txt` with rollback-safe backup.
+
+#### Option B — Manual UE4SS Mod Placement
+Copy the `Mods\UECapture\` folder from this repository into your game's UE4SS `Mods\` directory so the layout looks like:
+
+```text
+<GameRoot>\<Project>\Binaries\Win64\ue4ss\Mods\UECapture\
+├── dlls\
+│   └── main.dll
+└── enabled.txt
+```
+*(For flat UE4SS installs where `UE4SS.dll` sits directly in `Binaries\Win64\`, place `UECapture\` under `Binaries\Win64\Mods\`.)*
+
+### 3. Verify Mod Loading
+Launch your game normally (with RE-UE4SS or your custom loader active), then run:
+
+```powershell
+python -X utf8 .\host\uecap_agent.py doctor
+python -X utf8 .\host\uecap_agent.py status
+```
+
+If loaded cleanly, `status` returns live JSON showing `bridge_level` (`2` or `1`), active D3D12/D3D11 SwapChain resolution/format, and GPU capabilities.
+
+---
+
 ## Core Capabilities & Highlights
+
+<div align="center">
+  <img src="docs/assets/time-dilation-en.svg" width="960" alt="UECapture Deterministic Slow-Render and Fast-Render Time Dilation" />
+</div>
 
 ### 1. Deterministic Slow-Render & Fast-Render Time Dilation
 - **Slow-Render (Offline-Grade Quality on Any Sufficient-VRAM GPU)**: Locks Unreal's simulation step (`GEngine->bUseFixedFrameRate` / `FixedFrameRate`) to your exact target framerate (e.g., `60`, `120`, or custom FPS) and enforces `1 GameTick = 1 RHI Present` through a bounded, zero-deadlock `GT ↔ RHI` catch-up gate plus `r.GTSyncType=1`. Even if a laptop GPU or mid-range card renders native 4K Cinematic / Lumen / Path-Traced frames at `5–15 FPS` in real time, the output video is a zero-drop, constant-framerate `60 FPS` or `120 FPS` master — **provided physical GPU VRAM can hold the target resolution and scene buffers**. High-end workstations can likewise push past real-time ceilings (e.g., supersampled 4K120 cinematics).
@@ -55,15 +107,13 @@
 
 ### 2. Sample-Exact Lockstep Audio (`virtual_wasapi`) & Honest Tier 1/2/3 Verification
 - Ordinary `slomo` or slow-rendering either drops audio, stretches pitch, or drifts wildly out of sync. UECapture's `virtual_wasapi` engine intercepts `IAudioClient` / `IAudioRenderClient` in-process and drives audio synthesis from a deterministic virtual clock synchronized to each rendered video frame (e.g., exactly `800 samples/frame` at `48 kHz / 60 FPS`).
-- **Honest Verification Tiers (Never Faked)**:
+- **Honest Verification Tiers**:
   - **`Tier 1` (`tier1_verified_deterministic`)**: Verified single-stream WASAPI / Unreal `AudioMixerXAudio2` lockstep capture — zero dropped samples, normal pitch, zero cumulative drift across long slow-render takes, eligible for lossless/compressed `.mp4` / `.mkv` muxing (`--audio-delivery mux` or `both`), plus optional live hardware speaker monitoring (`--no-suppress-speakers`).
-  - **`Tier 2` / `Tier 3` (`process_loopback`)**: When a title uses multi-stream middleware (such as Wwise/FMOD recreating streams mid-session) or runs in real-time mode, UECapture transparently reports the actual tier in `<output>.audio.json` and enforces `--audio-max-tier` / `--allow-unverified-audio-mux` rather than fabricating a false `Tier 1` pass.
+  - **`Tier 2` / `Tier 3` (`process_loopback`)**: When a title uses multi-stream middleware (such as Wwise/FMOD recreating streams mid-session) or runs in real-time mode, UECapture transparently reports the actual tier in `<output>.audio.json` and enforces `--audio-max-tier` / `--allow-unverified-audio-mux` rather than misreporting an unverified stream as `Tier 1`.
 
 ### 3. Single-Binary Zero-Coupling Pure C++ UE4SS Mod (`UE 4.07 – 5.8+`)
 - One compiled DLL (`Mods/UECapture/dlls/main.dll`) requires **zero** game source code, **zero** `.pdb` symbols, and **zero** static `UE4SS.dll` / `d3d12.dll` / `dxgi.dll` import coupling.
-- At load time (and offline during `deploy.ps1`), UECapture dynamically probes `10..32` `CppUserModBase` vtable slots across RE-UE4SS v3 and v4 builds:
-  - **16-slot UE4SS hosts** (v3 dev/experimental, v4.0+): Full **`Level 2`** mode (SwapChain video + GameThread time dilation, CVars, HUD/fade, Camera & Sequencer reflection).
-  - **10-slot official UE4SS `v3.0.1` hosts**: Safe automatic **`Level 1`** mode (DXGI SwapChain real-time video & audio capture without risky reflection calls).
+- Dynamically probes `10..32` `CppUserModBase` vtable slots across RE-UE4SS v3 and v4 builds (`Level 2` on 16-slot hosts; safe automatic `Level 1` on 10-slot `v3.0.1` hosts).
 - AVX2 pixel-packing kernels are compiled into an isolated translation unit behind runtime CPUID checks (`0` leaked VEX/EVEX instructions in non-AVX2 code).
 
 ### 4. In-VRAM D3D12/D3D11 NVENC Zero-Copy & Cross-Vendor Encoder Cascade
@@ -132,7 +182,7 @@ sequenceDiagram
 UECapture is built around **honest telemetry** rather than hiding edge cases. Please review what is **not** solved yet before deploying:
 
 1. **Physical GPU VRAM Capacity Ceiling**:
-   - Slow-render eliminates GPU *compute throughput (FPS)* bottlenecks, **not physical VRAM capacity limits**. If native 4K/8K textures, virtual shadow maps, Lumen, or Path Tracing G-Buffers exceed your GPU's VRAM and trigger OS paging stalls or `DXGI_ERROR_DEVICE_REMOVED`, UECapture cannot manufacture more VRAM (using `--low-vram` reduces capture-side overhead, and `EngineGtController` dynamically caps `r.Streaming.PoolSize`, but scene footprint still must fit).
+   - Slow-render eliminates GPU *compute throughput (FPS)* bottlenecks, **not physical VRAM capacity limits**. If native 4K/8K textures, virtual shadow maps, Lumen, or Path Tracing G-Buffers exceed your GPU's VRAM and trigger OS paging stalls or `DXGI_ERROR_DEVICE_REMOVED`, UECapture cannot manufacture more VRAM (`--low-vram` reduces capture-side overhead, and `EngineGtController` dynamically caps `r.Streaming.PoolSize`, but the scene still must fit).
 2. **Wwise / FMOD Multi-Stream Audio & Sub-100 ms Constant Pipeline Offset**:
    - Titles using third-party middleware (`Wwise` / `FMOD`) that open multiple concurrent audio endpoints or recreate streams mid-session cannot currently be stepped deterministically via single-stream `virtual_wasapi`. UECapture detects this automatically and downgrades honestly to **`Tier 2` / `Tier 3` (`process_loopback`)** rather than claiming `Tier 1`. (Use `--audio-max-tier tier2` or `tier3`, plus `--allow-unverified-audio-mux` if muxing is desired.)
    - Even on verified `Tier 1` `AudioMixerXAudio2` titles (which achieve `0` cumulative drift and exact sample counts across long slow-render clips), a **constant ~70–90 ms initial mixer buffer latency offset** relative to video can remain. Native C-ABI audio provider plugins (`uecap_audio_register_provider`) for `AudioMixer`, `Wwise`, and `FMOD` are planned to eliminate both limitations.
@@ -141,36 +191,12 @@ UECapture is built around **honest telemetry** rather than hiding edge cases. Pl
 4. **Platform, Graphics API & Anti-Cheat Scope**:
    - **Windows 10/11 x64 only** (`Windows 10 Build 20348+` / Windows 11 required for `Tier 3` WASAPI Process-Tree Loopback).
    - **D3D11 and D3D12 only** (no Vulkan, OpenGL, Linux/Proton, or console support).
-   - **RE-UE4SS compatible single-player / offline titles only** — do **not** use with online multiplayer games protected by kernel anti-cheat (EAC, BattlEye, Vanguard, etc.).
-   - On official **10-slot UE4SS `v3.0.1`**, UECapture safely downgrades to **`Level 1`** (DXGI SwapChain capture works; `Level 2` GameThread slow-render/camera/sequencer reflection requires a 16-slot UE4SS v3 dev/experimental or v4 build).
+   - **Single-player / offline Unreal Engine titles permitting in-process mod or proxy-DLL loading** — do **not** use with online multiplayer games protected by kernel anti-cheat (EAC, BattlEye, Vanguard, etc.).
+   - On official **10-slot UE4SS `v3.0.1`** (or when loaded by a proxy DLL without a UE4SS Level-2 reflection host), UECapture runs in **`Level 1`** (DXGI SwapChain capture works; `Level 2` built-in GameThread slow-render/camera/sequencer reflection requires a 16-slot UE4SS v3 dev/experimental or v4 build, or an external GameThread driver).
 5. **Non-Engine Wall-Clock Game Timers**:
    - Rare game-specific systems that read OS wall clocks (`QueryPerformanceCounter` / `std::chrono::steady_clock`) directly instead of Unreal's `WorldDeltaSeconds` will advance at real wall-clock speed during slow-render.
 6. **HUD / Custom Slate Overlays**:
    - Because UECapture records the final presented SwapChain backbuffer, `hide_hud: true` hides standard Unreal `AHUD` layers, whereas custom Slate/UMG overlays that bypass `AHUD::bShowHUD` remain visible unless toggled off in-game.
-
----
-
-## Quick Start & Deployment
-
-### Prerequisites
-- **OS**: Windows 10/11 x64 (Build `20348+` recommended for Process-Tree Loopback)
-- **UE4SS**: [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) installed in your target Unreal game (**16-slot UE4SS v3 experimental/dev or v4.0+** recommended for full `Level 2` features)
-- **Python**: Python `3.10+` (for `host/uecap_agent.py` CLI and `deploy.ps1` offline ABI preflight)
-- **FFmpeg**: `ffmpeg.exe` and `ffprobe.exe` on `PATH` (or set `UECAP_FFMPEG_PATH` pointing to `ffmpeg.exe`) — used for audio muxing, fallback encoding, and output verification
-- **GPU**: NVIDIA RTX/GTX with NVENC API 12.2+ for In-VRAM Zero-Copy (AMD/Intel/older GPUs automatically use AMF/QSV/MF/CPU fallback)
-
-### 1-Command Transactional Deployment
-
-Run `deploy.ps1` pointing to either your game's root folder or its `ue4ss` directory:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "C:\Games\MyUE5Game"
-```
-
-What `deploy.ps1` does automatically:
-1. Locates the game's `Binaries\Win64\ue4ss` (or flat `Binaries\Win64`) installation.
-2. Runs a **read-only offline PE ABI preflight** against the target `UE4SS.dll` (`uecap_verify_ue4ss_pe_abi`), confirming whether it will run in `Level 2` (16-slot) or `Level 1` (10-slot) and refusing incompatible binaries unless `-Force` is passed.
-3. Atomically deploys `Mods\UECapture\dlls\main.dll` and `Mods\UECapture\enabled.txt` with rollback-safe backup.
 
 ---
 

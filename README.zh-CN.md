@@ -4,7 +4,7 @@
 
 # UECapture
 
-**面向虚幻引擎（`UE 4.07 – 5.8+`）的通用纯 C++ UE4SS 确定性变速录屏与逐帧锁步音频采集插件**
+**面向虚幻引擎（`UE 4.07 – 5.8+`）的通用纯 C++ 确定性变速录屏与逐帧锁步音频插件（推荐通过 RE-UE4SS 加载）**
 
 <p>
   <a href="README.md">English</a> &nbsp;|&nbsp;
@@ -15,7 +15,7 @@
   <img src="https://img.shields.io/badge/License-GPL--3.0-111111?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0 协议" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-111111?style=flat-square" alt="Windows x64" />
   <img src="https://img.shields.io/badge/Engine-UE%204.07%20--%205.8%2B-111111?style=flat-square&logo=unrealengine&logoColor=white" alt="Unreal Engine 4.07 - 5.8+" />
-  <img src="https://img.shields.io/badge/Host-RE--UE4SS%20v3%20%2F%20v4-111111?style=flat-square" alt="RE-UE4SS v3 / v4" />
+  <img src="https://img.shields.io/badge/Loader-RE--UE4SS%20%2F%20Proxy%20DLL-111111?style=flat-square" alt="推荐通过 RE-UE4SS 或代理 DLL 加载" />
   <img src="https://img.shields.io/badge/Graphics-D3D12%20%2F%20D3D11%20Zero--Copy-111111?style=flat-square" alt="D3D12 / D3D11 显存零拷贝" />
 </p>
 
@@ -23,23 +23,22 @@
 
 ---
 
+> [!IMPORTANT]
+> **加载方式说明**：**UECapture 是一个进程内纯 C++ 插件（`Mods/UECapture/dlls/main.dll`）**，并非独立运行的桌面录屏软件，**推荐通过 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 加载**到目标虚幻引擎游戏中（推荐使用 **16 槽 RE-UE4SS v3 开发/实验版或 v4.0+** 以启用完整 `Level 2` 慢渲染/快渲染、镜头与序列控制能力；官方 10 槽 UE4SS `v3.0.1` 会自动降级至 `Level 1` 仅保留 SwapChain 采集），**也可以通过其他具备同等进程内加载能力的自定义插件或代理 DLL 加载**（`main.dll` 静态导入表不耦合 `UE4SS.dll`，原生导出了 `uecap_initialize` / `uecap_shutdown` / `uecap_command_json` / `uecap_notify_game_tick` C 接口）。加载完成后，即可使用 `host/uecap_agent.py` 或命名管道 JSON RPC 调度录制。
+
 > **让你的笔记本或中端显卡也能录出原生 4K（乃至更高规格）最高等级画质的任意帧数成片（只要显存足够）；也能在轻负载场景下以 3×–4× 超实时速度批量高速出片。**
 
-**UECapture** 是一个单文件、零引擎头文件耦合的纯 C++ [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) 插件（`Mods/UECapture/dlls/main.dll`），配套 Python 自动化控制器（`host/uecap_agent.py`）与 Windows 命名管道 JSON RPC（`\\.\pipe\ue4ss_capture_<PID>`）。与只能被动跟随实时帧率抓屏的外部录屏工具不同，UECapture 深入虚幻进程内部，将 `1 次游戏主线程 Tick = 1 次 RHI Present = 精确虚拟音频样本` 严格锁步，无需游戏源码或 `.pdb` 符号即可让已发行的 UE4/UE5 作品具备离线渲染级别的录制与导演控制能力。
-
-<div align="center">
-  <img src="docs/assets/time-dilation-zh.svg" width="960" alt="UECapture 确定性慢渲染与快渲染变速管线" />
-</div>
+与只能被动跟随实时帧率抓屏的外部录屏工具不同，**UECapture** 通过 RE-UE4SS（或其他具备同等能力的自定义插件/代理 DLL）运行在虚幻进程内部，将 `1 次游戏主线程 Tick = 1 次 RHI Present = 精确虚拟音频样本` 严格锁步，无需游戏源码或 `.pdb` 符号即可让已发行的 UE4/UE5 作品具备离线渲染级别的录制与导演控制能力。
 
 ---
 
 ## 目录
 
+- [快速安装与部署（RE-UE4SS / 代理 DLL 加载）](#快速安装与部署re-ue4ss--代理-dll-加载)
 - [核心能力与最大特色](#核心能力与最大特色)
 - [系统架构一览](#系统架构一览)
 - [解决了哪些痛点问题](#解决了哪些痛点问题)
 - [尚未解决的问题与能力边界](#尚未解决的问题与能力边界)
-- [快速部署与环境要求](#快速部署与环境要求)
 - [典型调用方式与命令示例](#典型调用方式与命令示例)
 - [直接通过命名管道 JSON RPC 调用](#直接通过命名管道-json-rpc-调用)
 - [源码编译与离线门禁校验](#源码编译与离线门禁校验)
@@ -47,7 +46,60 @@
 
 ---
 
+## 快速安装与部署（RE-UE4SS / 代理 DLL 加载）
+
+### 1. 前置环境要求
+- **操作系统**：Windows 10/11 x64（建议 `Build 20348+`，用于 `Tier 3` 进程树回环音频）
+- **进程内加载宿主（推荐 RE-UE4SS，亦可由自定义插件 / 代理 DLL 加载）**：
+  - **推荐（`Level 2` 全功能）**：为目标虚幻游戏安装 16 槽 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v3 开发/实验版或 **v4.0+**——启用 GameThread 慢渲染/快渲染锁步、CVar 调控、HUD/淡出开关、镜头与 Sequencer 反射控制；
+  - **兼容回退（`Level 1` 采集模式）**：官方 10 槽 RE-UE4SS `v3.0.1` 会自动降级至 `Level 1`（保留 DXGI SwapChain 实时视频与音频采集，跳过不兼容的 GameThread 反射）；
+  - **自定义插件 / 代理 DLL 加载**：因 `Mods/UECapture/dlls/main.dll` 静态导入表不绑定 `UE4SS.dll`，其他具备进程内加载能力的自定义加载器或代理 DLL 也可直接 `LoadLibraryW` 并调用导出的 `uecap_initialize` / `uecap_command_json` / `uecap_shutdown`（若由外部驱动游戏帧步进，还可配合调用 `uecap_notify_game_tick`）。
+- **Python**：Python `3.10+`（用于 `host/uecap_agent.py` 控制端及 `deploy.ps1` 离线 PE ABI 预检）
+- **FFmpeg**：将 `ffmpeg.exe` 与 `ffprobe.exe` 加入系统 `PATH`（或通过环境变量 `UECAP_FFMPEG_PATH` 指向 `ffmpeg.exe`）——用于音画混流、非 NVENC 编码回退与成片校验
+- **显卡驱动**：NVIDIA 显卡建议支持 NVENC API 12.2+ 以启用显存内零拷贝；AMD / Intel 显卡自动走 AMF / QSV / Media Foundation / CPU 回退链
+
+### 2. 将 UECapture 部署到游戏的 UE4SS 目录
+
+#### 方式一：一键事务化部署（推荐）
+指向目标游戏根目录或 `ue4ss` 目录执行 `deploy.ps1`：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "C:\Games\MyUE5Game"
+```
+
+脚本会自动完成：
+1. 自动定位游戏内的 `Binaries\Win64\ue4ss`（或扁平 `Binaries\Win64`）UE4SS 目录；
+2. 对目标 `UE4SS.dll` 执行**只读离线 PE ABI 预检**（`uecap_verify_ue4ss_pe_abi`），提前确认目标将运行在 `Level 2`（16 槽）还是 `Level 1`（10 槽），遇不兼容的 `UE4SS.dll` 默认拒装（除非显式传入 `-Force`）；
+3. 带回滚保护地原子部署 `Mods\UECapture\dlls\main.dll` 与 `Mods\UECapture\enabled.txt`。
+
+#### 方式二：手动放入 UE4SS `Mods` 目录
+直接将本仓库的 `Mods\UECapture\` 目录复制到目标游戏的 UE4SS `Mods\` 目录下，最终路径结构如下：
+
+```text
+<游戏根目录>\<项目名>\Binaries\Win64\ue4ss\Mods\UECapture\
+├── dlls\
+│   └── main.dll
+└── enabled.txt
+```
+*（若目标游戏使用扁平 UE4SS 布局即 `UE4SS.dll` 直接位于 `Binaries\Win64\`，则放到 `Binaries\Win64\Mods\UECapture\` 下。）*
+
+### 3. 验证加载是否成功
+正常启动已挂载 RE-UE4SS（或自定义加载器）的游戏后，在终端执行：
+
+```powershell
+python -X utf8 .\host\uecap_agent.py doctor
+python -X utf8 .\host\uecap_agent.py status
+```
+
+若 `status` 正常返回实时 JSON，并显示 `bridge_level`（`2` 或 `1`）、当前 D3D12/D3D11 SwapChain 分辨率/格式及显卡能力，即表示已通过 RE-UE4SS 加载成功。
+
+---
+
 ## 核心能力与最大特色
+
+<div align="center">
+  <img src="docs/assets/time-dilation-zh.svg" width="960" alt="UECapture 确定性慢渲染与快渲染变速管线" />
+</div>
 
 ### 1. 确定性慢渲染与快渲染（将显卡算力与成片帧率彻底解耦）
 - **慢渲染（离线级升格母带）**：通过 `GEngine->bUseFixedFrameRate` / `FixedFrameRate` 锁定固定仿真步长，配合有界零死锁 `GT ↔ RHI` 追赶门控与 `r.GTSyncType=1`，强制保证 `1 次逻辑 Tick = 1 次屏幕 Present`。即使轻薄本/游戏本或中端桌面显卡在开启原生 4K、影视级画质、Lumen 或路径追踪时实时帧率只有 `5–15 FPS`，依然能够输出 **0 丢帧、精确恒定帧率（CFR）的 60 FPS / 120 FPS 丝滑成片**——**前提是显卡物理显存足以容纳目标分辨率与场景渲染缓冲**；同样地，高端显卡也可借此突破实时极限（如录制超采样 4K 120 FPS 过场母带）。
@@ -55,15 +107,13 @@
 
 ### 2. `virtual_wasapi` 逐帧锁步音频与诚实分级校验（Tier 1 / 2 / 3）
 - 传统慢放（`slomo`）或低帧率强录往往导致声音变调、断续、彻底无声或严重音画漂移。UECapture 的 `virtual_wasapi` 引擎在进程内拦截 `IAudioClient` / `IAudioRenderClient`，由绑定每一帧画面推进的虚拟时钟驱动音频合成（例如 `48 kHz / 60 FPS` 严格每帧步进 `800` 个音频样本）。
-- **诚实分级报告（绝不造假）**：
-  - **`Tier 1`（`tier1_verified_deterministic`）**：适用于走标准 WASAPI / 虚幻原生 `AudioMixerXAudio2` 的单流音频作品——长镜头慢渲染全程 0 丢样本、音调完全正常、0 累计漂移，支持直接无损/压缩封装进 `.mp4` / `.mkv`（`--audio-delivery mux` 或 `both`），且可通过 `--no-suppress-speakers` 保留录制期本机扬声器监听。
-  - **`Tier 2` / `Tier 3`（`process_loopback`）**：当游戏使用多流音频中间件（如 Wwise / FMOD 录制中途重建流）或运行实时模式时，插件会在 `<output>.audio.json` 侧车中如实标明实际等级，并通过 `--audio-max-tier` 与 `--allow-unverified-audio-mux` 拦截越级混流，绝不把未验证音频伪装成 `Tier 1`。
+- **诚实分级报告**：
+  - **`Tier 1`（`tier1_verified_deterministic`）**：适用于走标准 WASAPI / 虚幻原生 `AudioMixerXAudio2` 的单流音频作品——长镜头慢渲染全程 0 丢样本、音调正常、0 累计漂移，支持直接无损/压缩封装进 `.mp4` / `.mkv`（`--audio-delivery mux` 或 `both`），且可通过 `--no-suppress-speakers` 保留录制期本机扬声器监听。
+  - **`Tier 2` / `Tier 3`（`process_loopback`）**：当游戏使用多流音频中间件（如 Wwise / FMOD 录制中途重建流）或运行实时模式时，插件会在 `<output>.audio.json` 侧车中如实标明实际等级，并通过 `--audio-max-tier` 与 `--allow-unverified-audio-mux` 拦截越级混流，避免将未验证音频误标为 `Tier 1`。
 
 ### 3. 单文件零耦合纯 C++ UE4SS 插件（跨 `UE 4.07 – 5.8+`）
 - 交付物仅为单个 `Mods/UECapture/dlls/main.dll`：不依赖游戏源码与 `.pdb`，静态/延迟导入表零耦合 `UE4SS.dll`、`d3d12.dll`、`dxgi.dll` 等运行库。
-- 加载期与 `deploy.ps1` 离线预检阶段动态探测 RE-UE4SS 的 `10..32` 槽 `CppUserModBase` 虚表布局：
-  - **16 槽 UE4SS 宿主**（v3 实验版/开发版、v4.0+）：运行完整 **`Level 2`** 模式（视频采集 + GameThread 变速渲染、CVar、HUD/淡出、镜头与 Sequencer 反射控制）。
-  - **10 槽官方 UE4SS `v3.0.1` 宿主**：自动安全降级至 **`Level 1`** 模式（支持 DXGI SwapChain 实时音视频采集，跳过不兼容的反射调用，不崩溃）。
+- 启动期动态探测 RE-UE4SS 的 `10..32` 槽 `CppUserModBase` 虚表布局（16 槽宿主自动全功能 `Level 2`，官方 10 槽 `v3.0.1` 自动安全降级 `Level 1`）。
 - AVX2 像素打包代码严格隔离在独立编译单元并由运行期 CPUID 守卫（非 AVX2 代码段 0 条 VEX/EVEX 泄漏指令）。
 
 ### 4. D3D12/D3D11 显存内 NVENC 零拷贝与全显卡回退链
@@ -134,15 +184,15 @@ UECapture 坚持**诚实遥测、不掩盖边界**原则。正式使用前请了
 1. **物理显存（VRAM）容量硬上限**：
    - 慢渲染消除的是 GPU **算力吞吐（实时 FPS）**瓶颈，但**无法凭空变出显存**。如果原生 4K/8K 贴图、虚拟阴影贴图、Lumen 或路径追踪 G-Buffer 超过显卡物理显存导致系统内存换页卡死或触发 `DXGI_ERROR_DEVICE_REMOVED`，插件无法绕过硬件容量限制（`--low-vram` 与动态 `r.Streaming.PoolSize` 预算限制可尽量压缩录制端占用，但场景本身仍须放得进显存）。
 2. **Wwise / FMOD 多流中间件音频与约 70–90 ms 固定管线偏移**：
-   - 使用 `Wwise` / `FMOD` 且同时打开多条音频流或中途重建流的游戏，目前还无法仅凭单流 `virtual_wasapi` 实现全流确定性步进；UECapture 会自动识别并诚实降级为 **`Tier 2` / `Tier 3`（进程内回环）**（需显式传入 `--audio-max-tier tier2` 或 `tier3`，若需混流还需加 `--allow-unverified-audio-mux`），绝不虚报 `Tier 1`。
+   - 使用 `Wwise` / `FMOD` 且同时打开多条音频流或中途重建流的游戏，目前还无法仅凭单流 `virtual_wasapi` 实现全流确定性步进；UECapture 会自动识别并诚实降级为 **`Tier 2` / `Tier 3`（进程内回环）**（需显式传入 `--audio-max-tier tier2` 或 `tier3`，若需混流还需加 `--allow-unverified-audio-mux`），不会将其误报为 `Tier 1`。
    - 即便是在已达 `Tier 1` 的虚幻原生 `AudioMixerXAudio2` 游戏中（长镜头 0 累计漂移、总样本数零误差），由于音频混音器初始缓冲管线延迟，音轨相对画面仍可能存在约 **70–90 ms 的固定常值偏移**。面向 `AudioMixer` / `Wwise` / `FMOD` 的原生 C-ABI Provider 体系（`uecap_audio_register_provider`）已预留接口，计划在后续阶段推进彻底解决。
 3. **快渲染（`super_realtime_mult > 1.0`）仅支持纯视频**：
    - 确定性音频要求 `super_realtime_mult <= 1.0`；同时开启超实时快渲染与确定性音频会在启动期直接拒绝（`deterministic_audio_conflicts_with_super_realtime_dilation`）。
 4. **平台、图形接口与反作弊限制**：
    - **仅支持 Windows 10/11 x64**（`Tier 3` 进程树回环需 `Windows 10 Build 20348+` 或 Windows 11）。
    - **仅支持 D3D11 / D3D12**，不支持 Vulkan、OpenGL、Linux/Proton 或主机平台。
-   - **仅面向可合法加载 RE-UE4SS 的单机 / 离线虚幻作品**，**禁止**用于带内核反作弊（EAC / BattlEye / Vanguard 等）的联机网游。
-   - 官方 **10 槽 UE4SS `v3.0.1`** 上插件会自动降级至 **`Level 1`**（仅保留 DXGI 视频采集；慢渲染、快渲染、镜头与序列控制等 `Level 2` 能力需使用 16 槽 UE4SS v3 实验/开发版或 v4 版本）。
+   - **面向允许进程内加载插件/代理 DLL 的单机或离线虚幻作品**，请勿用于带内核反作弊（EAC / BattlEye / Vanguard 等）的联机网游。
+   - 在官方 **10 槽 UE4SS `v3.0.1`** 或不提供 UE4SS `Level 2` 反射能力的代理 DLL 环境下，插件运行在 **`Level 1`** 模式（保留 DXGI 视频与音频采集；内置的慢渲染、快渲染、镜头与序列反射控制需要 16 槽 UE4SS v3 实验/开发版或 v4 宿主，或由自定义宿主自行接管主线程步进）。
 5. **脱离引擎 `WorldDeltaSeconds` 的外部墙钟逻辑**：
    - 极少数游戏自定义逻辑若绕过虚幻引擎时间步长、直接读取操作系统 `QueryPerformanceCounter` / `steady_clock`，在慢渲染期间仍会按现实墙钟推进。
 6. **UI / 自定义 Slate 浮层**：
@@ -150,33 +200,9 @@ UECapture 坚持**诚实遥测、不掩盖边界**原则。正式使用前请了
 
 ---
 
-## 快速部署与环境要求
-
-### 环境要求
-- **操作系统**：Windows 10/11 x64（建议 `Build 20348+`）
-- **UE4SS 宿主**：目标游戏已安装 [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS)（推荐使用 **16 槽 UE4SS v3 实验版/开发版或 v4.0+** 以启用完整 `Level 2` 能力）
-- **Python**：Python `3.10+`（用于 `host/uecap_agent.py` 控制端及 `deploy.ps1` 离线 ABI 预检）
-- **FFmpeg**：将 `ffmpeg.exe` 与 `ffprobe.exe` 加入系统 `PATH`（或通过环境变量 `UECAP_FFMPEG_PATH` 指向 `ffmpeg.exe`）——用于音画混流、非 NVENC 编码回退与成片校验
-- **显卡驱动**：NVIDIA 显卡建议支持 NVENC API 12.2+ 以启用显存零拷贝；AMD / Intel 显卡自动走 AMF / QSV / MF / CPU 回退链
-
-### 一键事务化部署（`deploy.ps1`）
-
-指向目标游戏根目录或 `ue4ss` 目录执行：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "C:\Games\MyUE5Game"
-```
-
-部署脚本会自动完成：
-1. 自动定位游戏内的 `Binaries\Win64\ue4ss`（或扁平 `Binaries\Win64`）目录；
-2. 对目标 `UE4SS.dll` 执行**只读离线 PE ABI 预检**（`uecap_verify_ue4ss_pe_abi`），提前确认目标将运行在 `Level 2`（16 槽）还是 `Level 1`（10 槽），遇不兼容宿主默认拒装（除非显式传入 `-Force`）；
-3. 带回滚保护地原子部署 `Mods\UECapture\dlls\main.dll` 与 `Mods\UECapture\enabled.txt`。
-
----
-
 ## 典型调用方式与命令示例
 
-启动已装载 `UECapture` 的游戏后，即可通过 `host/uecap_agent.py` 全权调度（默认自动发现游戏 PID 与命名管道，也可手动指定 `--pid <PID>` 或 `--pipe \\.\pipe\ue4ss_capture_<PID>`）。
+启动已加载 `UECapture` 的游戏后，即可使用 `host/uecap_agent.py` 全权调度（默认自动发现游戏 PID 与命名管道，也可手动指定 `--pid <PID>` 或 `--pipe \\.\pipe\ue4ss_capture_<PID>`）。
 
 ### 1. 环境体检与硬件编码器探测
 ```powershell
