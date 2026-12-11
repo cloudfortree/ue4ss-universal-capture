@@ -113,13 +113,13 @@ Confirm `"capture_ready": true` and check `"bridge_level"` (`2` for full GameThr
 
 ### 1. Deterministic Slow-Render & Fast-Render Time Dilation (Requires Active UE4SS `Level 2`)
 - **Slow-Render (Offline-Grade Quality on Sufficient-VRAM GPUs)**: Locks Unreal's simulation step (`GEngine->bUseFixedFrameRate` / `FixedFrameRate`) to your target output framerate (`1–240 FPS`, clamped in `capture_manager.cpp`). When capturing with `--pacing game_tick`, UECapture enforces fixed-step CFR output and runs a bounded `GT ↔ RHI` catch-up gate (plus `r.GTSyncType=1` where supported by the engine) while auditing `tick_delta_mismatches`, timeouts, and `dropped_frames` in final telemetry. Even a laptop or mid-range GPU rendering heavy native 4K Lumen or Path-Traced scenes at `5–15 FPS` can record smooth `60 FPS` or `120 FPS` masters — **provided physical GPU VRAM holds the scene buffers and wall-clock wait budgets are sized accordingly** (for very long low-FPS takes, use `start` + polling `wait` because `record` enforces an automatic ~15× target-duration wait budget).
-- **Fast-Render (Super-Realtime Batch Capture)**: On lightweight scenes, motion-reference datasets, or automated previews, set `super_realtime: "on"`, `super_realtime_mult` (up to `6.0×`, e.g., `3.0×`), `vsync: 0`, `max_fps: 0` (and `unfocused_fps_limit: 0` for background runs) with `--pacing game_tick`. When the GPU sustains `180–240` submitted FPS (and no active `MovieSceneSlomoTrack` clamps effective multiplier back to `1.0×`), a 10-second 60 FPS clip takes an estimated ~`2.5–3.3` wall-clock seconds. Fast-render explicitly rejects **deterministic** audio combinations (video-only is recommended so sped-up video does not mismatch wall-clock audio).
+- **Fast-Render (Super-Realtime Batch Capture)**: On lightweight scenes, motion-reference datasets, or automated previews, set `super_realtime: "on"`, `super_realtime_mult` (up to `6.0×`, e.g., `3.0×`), `vsync: 0`, `max_fps: 0` (and `unfocused_fps_limit: 0` for background runs) with `--pacing game_tick`. When the GPU sustains `180–240` submitted FPS (and no `MovieSceneSlomoTrack` object is found in the loaded world, which clamps the effective multiplier back to `1.0×`), a 10-second 60 FPS clip takes an estimated ~`2.5–3.3` wall-clock seconds. Fast-render explicitly rejects **deterministic** audio combinations (video-only is recommended so sped-up video does not mismatch wall-clock audio).
 
 ### 2. Audio Backends & Honest Tier 1 / 2 / 3 Verification
 - **`virtual_wasapi` Deterministic Clock (`Tier 1` & `Tier 2`)**: Intercepts `IAudioClient` / `IAudioRenderClient` in-process and advances an exact rational sample accumulator per rendered frame (for example, `48 kHz / 60 FPS` advances `800` integer samples/frame).
   - **`Tier 1` (`tier1_verified_deterministic`)**: Achieved on `--pacing game_tick` with an active `Level 2` bridge, an observed virtualizable WASAPI stream (such as Unreal's `AudioMixerXAudio2`), verified `r.OneFrameThreadLag=0` readback, and per-frame step binding — producing normal-pitch, zero-cumulative-drift audio eligible for `.mp4` / `.mkv` muxing (`--audio-delivery mux` or `both`), with optional live speaker monitoring (`--no-suppress-speakers`).
-  - **`Tier 2` (Unverified Deterministic Candidate)**: Reported by `virtual_wasapi` or a `c_abi_provider` when strict `Tier 1` proof conditions are not all satisfied (e.g., mid-session stream resets or multi-stream middleware). If no active virtualizable render stream is observed, deterministic start can fail cleanly unless `--allow-video-only-on-audio-unavailable` is passed. Mixing multiple tracks into a single audio stream requires `--audio-mix-policy explicit_mix`.
-- **`process_loopback` Wall-Clock Reference (`Tier 3`)**: Selected on realtime audio (`--audio-mode realtime` or `--pacing realtime`) via Windows Process-Tree Loopback (**Windows 11 / Server 2022 `Build 20348+`**). Requires `--allow-unverified-audio-mux` when muxing (`--audio-delivery mux`/`both`).
+  - **`Tier 2` (Unverified Deterministic Candidate)**: Reported by `virtual_wasapi` or a `c_abi_provider` when strict `Tier 1` proof conditions are not all satisfied (e.g., mid-session stream resets or multi-stream middleware). Explicit `--audio-mode deterministic` defaults to requiring `Tier 1`, so falling back to `Tier 2` fails the session unless `--audio-max-tier tier2` is passed (and muxing `Tier 2` additionally requires `--allow-unverified-audio-mux`). `--allow-video-only-on-audio-unavailable` covers the case where no active render stream is observed; if observed streams exist but none are virtualizable, deterministic start still refuses. Mixing multiple tracks into a single audio stream requires `--audio-mix-policy explicit_mix`.
+- **`process_loopback` Wall-Clock Reference (`Tier 3`)**: Selected when `--audio-mode realtime` is requested, or automatically when `--audio-mode auto` is combined with `--pacing realtime`, via Windows Process-Tree Loopback (**Windows 11 / Server 2022 `Build 20348+`**). Requires `--allow-unverified-audio-mux` when muxing (`--audio-delivery mux`/`both`).
 - **Audio Deliverables by `--audio-delivery`**:
   - `wav` (default): keeps standalone `<output>.master.wav` (deterministic) or `<output>.proc_audio.wav` (process loopback) + `<output>.audio.json`.
   - `mux`: muxes audio into the video container with explicit `--audio-codec` and removes the intermediate `.wav` on success (keeps `<output>.audio.json`).
@@ -133,13 +133,13 @@ Confirm `"capture_ready": true` and check `"bridge_level"` (`2` for full GameThr
 ### 4. D3D12/D3D11 Hardware Encoding & Color-Space Verification
 - **In-VRAM NVENC Zero-Copy (NVIDIA)**: Requires **NVENC API `13.0+`** plus device/codec/shared-resource support and sufficient live DXGI VRAM budget. Keeps raw frames in GPU memory (GPU-side copy/format conversion may still occur) for `AV1`, `HEVC 10-bit`, and `H.264` (`4:2:0` / `4:4:4`).
 - **Vendor-Sorted Readback Fallback**: When Zero-Copy is unavailable or disabled, the readback pipeline probes encoders sorted by active adapter vendor (including FFmpeg NVENC on NVIDIA, AMF on AMD, QSV on Intel, Media Foundation, and software `libx264`).
-- **Dual-Active `DIRECT` Queue Proof (DLSS-G Streamline / FSR3)**: Binds SwapChain presentation queues via creation, `ResizeBuffers`, or live `Present` queue proof; if multi-queue ownership cannot be proven safely, fails honestly with `ambiguous_multi_active_direct_queues` rather than risking unsafe synchronization.
+- **Dual-Active `DIRECT` Queue Proof (DLSS-G Streamline / FSR3)**: Binds SwapChain presentation queues via creation, `ResizeBuffers1`, or live `Present` queue proof; if multi-queue ownership cannot be proven safely, fails honestly with `ambiguous_multi_active_direct_queues` rather than risking unsafe synchronization.
 - **HDR10 vs. 10-Bit SDR Signal Priority**: Resolves source color space in strict priority order: manual `--source-color-space` override → observed `IDXGISwapChain3::SetColorSpace1` → engine HDR CVar probe (when available) → pixel-format default. `--preserve-hdr10` requests ST.2084 PQ (`BT.2020`) preservation when the source is classified as HDR10 and a 10-bit encoder initializes (readback falls back to NV12 SDR if 10-bit encoder init fails).
 
 ### 5. Non-Intrusive Background Automation, Director Controls & Reversible LIFO Restore
 - **Background Launch & Window Guard**: `--launch-mode background` starts the game without activating foreground focus; `--window-mode unocclude_bottom` applies `SW_SHOWNOACTIVATE` + `HWND_BOTTOM` (note that `HWND_BOTTOM` alone does not guarantee an unobstructed window if another maximized foreground window covers it; combine with `t.IdleWhenNotForeground=0` in `Level 2` sessions).
 - **Camera & Sequencer Director API (`Level 2`)**: Supports `tripod` (automatically suppresses camera cuts), `wide`, `fixed`, `follow`, piecewise keyframe interpolation with optional `ease` curves, and `LevelSequence` `[start_frame, end_frame)` clipping (matching via `filter` / `sequence` / `actor_name` / `asset_name`, both on currently playing matched sequences and on future plays when `on_new_play: true`). Session-scoped `--camera-ctl-json` / `--sequence-ranges-json` auto-restore on session end; standalone `camera-ctl` / `sequence-ctl` overrides persist until explicitly restored.
-- **Reversible LIFO Restore**: Session stop and `restore-all` restore EngineGT and Camera/Sequencer overrides in strict LIFO order while the GameThread is active (check `host_restored`, `engine_restore_pending`, and `camseq_restore_failed` in telemetry; `clear_camera_fade: "force_clear"` invokes `StopCameraFade` and restores readable pre-override fields). Window placement and host-saved WASAPI process mute are restored separately via `window-ctl --mode restore` and `mute-process --mode restore`.
+- **Reversible LIFO Restore**: Session stop and `restore-all` restore EngineGT and Camera/Sequencer overrides in strict LIFO order while the GameThread is active (`restore-all` returns camera/sequencer status and fails with `restore_all_incomplete` if incomplete; query `status` for session-level `host_restored`, `engine_restore_pending`, and `camseq_restore_failed`; `clear_camera_fade: "force_clear"` invokes `StopCameraFade` and restores readable pre-override fields). Window placement and host-saved WASAPI process mute are restored separately via `window-ctl --mode restore` and `mute-process --mode restore`.
 
 ---
 
@@ -185,7 +185,7 @@ sequenceDiagram
 | **4K Ultra / Path Tracing stutters & drops frames** | External recorders (OBS, ShadowPlay) sample wall-clock time; when the GPU renders at 12 FPS, recordings duplicate frames or stutter. | Locks `GEngine->FixedFrameRate` + `--pacing game_tick` bounded `GT ↔ RHI` lockstep (`1–240 FPS`) with explicit drop & tick-delta telemetry. |
 | **`slomo` ruins game audio pitch or breaks sync** | Unreal's real-time audio mixer drains against wall-clock WASAPI buffers, causing pitched-down, choppy, or silent soundtracks. | `virtual_wasapi` steps Win32 WASAPI per rendered frame on `game_tick` (`Tier 1` on verified single-stream `AudioMixerXAudio2`, normal pitch). |
 | **UE 5.4+ mid-session `tick_delta=2` coalescing** | Under GPU saturation with `r.VSync=0` & `r.GTSyncType=0`, `r.OneFrameThreadLag=0` only waits on RenderThread, allowing RHIThread overlap where 2 GameTicks coalesce into 1 Present. | Layer-1 bounded `NotifyGameTick ↔ OnPresent` catch-up gate (in `game_tick` mode) + Layer-2 conditional `r.GTSyncType=1` CVar guard. |
-| **DLSS Frame Gen / FSR3 dual-queue capture errors** | Streamline (`sl.interposer`) & FSR3 introduce a second active `DIRECT` queue after late mod attach, breaking naive SwapChain queue assumptions. | Binds queues via creation / `ResizeBuffers` / live `Present` proof and fails explicitly with `ambiguous_multi_active_direct_queues` if ownership cannot be proven. |
+| **DLSS Frame Gen / FSR3 dual-queue capture errors** | Streamline (`sl.interposer`) & FSR3 introduce a second active `DIRECT` queue after late mod attach, breaking naive SwapChain queue assumptions. | Binds queues via creation / `ResizeBuffers1` / live `Present` proof and fails explicitly with `ambiguous_multi_active_direct_queues` if ownership cannot be proven. |
 | **Dim/dark recordings on Windows HDR desktops** | Many games create `R10G10B10A2_UNORM` 10-bit SDR SwapChains while Windows HDR is enabled; blind format heuristics falsely tag them as HDR10 PQ. | Evaluates explicit `--source-color-space` → `SetColorSpace1` → engine HDR probe → format default before requesting PQ (`--preserve-hdr10`). |
 | **Background capture throttles or steals focus** | Minimizing/occluding a DXGI window triggers `DXGI_STATUS_OCCLUDED` and `t.IdleWhenNotForeground`, slowing rendering. | `--launch-mode background` + `--window-mode unocclude_bottom` + `t.IdleWhenNotForeground=0` avoids focus stealing while keeping rendering active. |
 | **Dirty game state left after recording** | Manual console commands (`r.SetRes`, `FixedFrameRate`, HUD toggle, camera overrides) stay stuck after recording stops. | LIFO undo stack restores EngineGT and Camera/Sequencer overrides on live GameThread stop or `restore-all` (reporting `host_restored` / `engine_restore_pending`). |
@@ -244,7 +244,7 @@ python -X utf8 .\host\uecap_agent.py record `
 > - `record` waits up to ~`15×` target clip duration in wall-clock time; for ultra-long or very slow takes (e.g., `5 FPS` live → `120 FPS` output), use `start` + repeated `wait` polling instead.
 
 ### 3. Fast-Render: Super-Realtime 3× Batch Video Capture (Video-Only, `Level 2`)
-Unlocks VSync and `t.MaxFPS` under `--pacing game_tick` (add `"unfocused_fps_limit":0` when running in background; effective multiplier falls back to `1.0×` if a `MovieSceneSlomoTrack` is active):
+Unlocks VSync and `t.MaxFPS` under `--pacing game_tick` (add `"unfocused_fps_limit":0` when running in background; effective multiplier falls back to `1.0×` if a `MovieSceneSlomoTrack` object is found):
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\fast_batch_60fps.mp4" `
@@ -254,7 +254,7 @@ python -X utf8 .\host\uecap_agent.py record `
 ```
 
 ### 4. Real-Time Zero-Copy Gameplay Capture (HDR10 Passthrough Request + `Tier 3` Audio)
-Requests ST.2084 PQ (`BT.2020`) when the SwapChain is classified as HDR10 and a 10-bit encoder initializes (verify final `bt2020` / `smpte2084` / 10-bit pixel format in the output JSON `ffprobe` block; `Tier 3` process loopback requires Windows 11 / Server 2022 `Build 20348+`):
+Requests ST.2084 PQ (`BT.2020`) when the SwapChain is classified as HDR10 and a 10-bit encoder initializes (verify actual encoder in top-level `active_encoder` and final `bt2020` / `smpte2084` / 10-bit pixel format in the output JSON `ffprobe` block; `Tier 3` process loopback requires Windows 11 / Server 2022 `Build 20348+`):
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\gameplay_hdr10.mp4" `
@@ -277,7 +277,7 @@ python -X utf8 .\host\uecap_agent.py `
 ```
 
 ### 6. Camera Lock, Sequencer Range Clipping & State Restoration (`Level 2`)
-- **Standalone overrides** (`camera-ctl`, `sequence-ctl`) persist until you run `restore-camera` or `restore-all`.
+- **Standalone overrides** persist until restored: `restore-camera` restores only persistent `camera-ctl` overrides (leaving `sequence-ctl` ranges active), while `restore-all` restores both EngineGT and Camera/Sequencer overrides.
 - **Session-scoped overrides** (`--camera-ctl-json` object / `--sequence-ranges-json` array or object passed to `start`/`record`) automatically restore when that capture session finishes.
 
 ```powershell
@@ -295,8 +295,10 @@ python -X utf8 .\host\uecap_agent.py record `
   --camera-ctl-json '{"mode":"tripod","fov":65}' `
   --sequence-ranges-json '[{"filter":"BossIntro","start_frame":30,"end_frame":180,"on_new_play":true}]'
 
-# Restore EngineGT + Camera/Sequencer overrides (check host_restored / engine_restore_pending)
+# Restore both EngineGT and Camera/Sequencer overrides (check ok: true; returns restore_all_incomplete on partial failure)
 python -X utf8 .\host\uecap_agent.py restore-all
+# Optional: query session status to inspect host_restored / engine_restore_pending
+python -X utf8 .\host\uecap_agent.py status
 # Restore window placement or host-saved WASAPI process mute separately when used
 python -X utf8 .\host\uecap_agent.py window-ctl --mode restore
 python -X utf8 .\host\uecap_agent.py mute-process --mode restore
@@ -339,12 +341,20 @@ start = pipe_rpc(PIPE, {
 assert start.get("ok"), f"Start failed: {start}"
 sid = start["session_id"]
 
-while True:
+deadline = time.monotonic() + 300.0
+while time.monotonic() < deadline:
     cur = pipe_rpc(PIPE, {"op": "wait", "timeout_ms": 5000}, timeout_s=15.0)
-    if cur.get("session_id") == sid and cur.get("state") in ("completed", "failed", "idle"):
+    if cur.get("session_id") != sid:
+        raise RuntimeError(f"Session {sid} replaced by {cur.get('session_id')}: {cur}")
+    state = cur.get("state")
+    if state == "completed" and cur.get("ok"):
         print(cur)
         break
+    if state in ("failed", "idle") or (state == "completed" and not cur.get("ok")):
+        raise RuntimeError(f"Capture session {sid} did not succeed: {cur}")
     time.sleep(0.1)
+else:
+    raise TimeoutError(f"Timed out waiting for session {sid}")
 ```
 
 Core RPC operations: `status`, `probe_encoders`, `start`, `wait`, `stop`, `window_ctl`, `camera_ctl`, `camera_status`, `sequence_ctl`, `trigger_timeline`, `restore_camera`, `restore_all`, `audio_start`, `audio_stop`, `audio_status`.

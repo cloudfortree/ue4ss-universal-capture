@@ -156,12 +156,15 @@ jobs:
         shell: pwsh
         run: |
           $stage = "build\package_ue4ss_v3_msvc143_md"
-          New-Item -ItemType Directory -Force -Path "$stage\Mods\UECapture\dlls", "$stage\host" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\Mods\UECapture\dlls", "$stage\host", "$stage\docs\assets", "$stage\native" | Out-Null
           Copy-Item -Force "Mods\UECapture\dlls\main.dll" "$stage\Mods\UECapture\dlls\main.dll"
           Copy-Item -Force "Mods\UECapture\enabled.txt" "$stage\Mods\UECapture\enabled.txt"
           Copy-Item -Force "deploy.ps1" "$stage\deploy.ps1"
           Copy-Item -Force "host\uecap_agent.py" "$stage\host\uecap_agent.py"
           Copy-Item -Force "adapters\ue4ss_targets.json" "$stage\ue4ss_targets.json"
+          Copy-Item -Force "docs\assets\*.svg" "$stage\docs\assets\"
+          Copy-Item -Force "native\ue_capture_api.h" "$stage\native\ue_capture_api.h"
+          Copy-Item -Force "native\ue_capture_audio_abi.h" "$stage\native\ue_capture_audio_abi.h"
           Copy-Item -Force "LICENSE" "$stage\LICENSE"
           Copy-Item -Force "README.md" "$stage\README.md"
           Copy-Item -Force "README.zh-CN.md" "$stage\README.zh-CN.md"

@@ -113,13 +113,13 @@ python -X utf8 .\host\uecap_agent.py status
 
 ### 1. 确定性慢渲染与快渲染（需已激活的 UE4SS `Level 2`）
 - **慢渲染（离线级升格母带）**：通过 `GEngine->bUseFixedFrameRate` / `FixedFrameRate` 锁定固定仿真步长，输出目标帧率支持 `1–240 FPS`（源码上限钳制）。在 `--pacing game_tick` 模式下，插件按固定步长输出 CFR 成片，并启用有界 `GT ↔ RHI` 追赶门控（引擎支持时附加 `r.GTSyncType=1`），同时在终态遥测中如实记录 `tick_delta_mismatches`、等待超时与 `dropped_frames`。即使笔记本或中端显卡在重负载原生 4K Lumen / 路径追踪下实时只有 `5–15 FPS`，只要**显卡物理显存容纳得下目标场景与渲染缓冲**并配置好等待预算，也能产出流畅的 `60 FPS` / `120 FPS` 母带（提示：`record` 对普通定长会话默认按目标片长约 15 倍等待，超长超慢镜头请改用 `start` + 轮询 `wait`）。
-- **快渲染（超实时批处理采集）**：在轻负载场景、动作素材库或批量回归预览中，搭配 `--pacing game_tick` 设置 `super_realtime: "on"`、`super_realtime_mult`（最高 `6.0×`，常用 `3.0×`）、`vsync: 0`、`max_fps: 0`（后台按需加 `unfocused_fps_limit: 0`）。当硬件实际能持续提交 `180–240 FPS`（且场景中无 `MovieSceneSlomoTrack` 将有效倍率回退为 `1.0×`）时，录制 10 秒 60 FPS 视频估算仅需约 `2.5–3.3` 秒现实时间。快渲染显式拒绝**确定性音频**组合（推荐纯视频，以免墙钟音频与加速画面失配）。
+- **快渲染（超实时批处理采集）**：在轻负载场景、动作素材库或批量回归预览中，搭配 `--pacing game_tick` 设置 `super_realtime: "on"`、`super_realtime_mult`（最高 `6.0×`，常用 `3.0×`）、`vsync: 0`、`max_fps: 0`（后台按需加 `unfocused_fps_limit: 0`）。当硬件实际能持续提交 `180–240 FPS`（且场景中未发现 `MovieSceneSlomoTrack` 对象，否则有效倍率会自动回退为 `1.0×`）时，录制 10 秒 60 FPS 视频估算仅需约 `2.5–3.3` 秒现实时间。快渲染显式拒绝**确定性音频**组合（推荐纯视频，以免墙钟音频与加速画面失配）。
 
 ### 2. 音频后端与诚实分级校验（Tier 1 / 2 / 3）
 - **`virtual_wasapi` 确定性虚拟时钟（`Tier 1` 与 `Tier 2`）**：进程内拦截 `IAudioClient` / `IAudioRenderClient`，按每帧画面的有理数累计预算步进音频采样（例如 `48 kHz / 60 FPS` 整数步进 `800` 样本/帧）。
   - **`Tier 1`（`tier1_verified_deterministic`）**：需要 `--pacing game_tick` + 已激活 `Level 2` + 已观测到的可虚拟化 WASAPI 渲染流（如虚幻原生 `AudioMixerXAudio2`）+ 通过 `r.OneFrameThreadLag=0` 回读与逐帧绑定校验——产出原速不变调、0 累计漂移的音频，可直接用于 `.mp4` / `.mkv` 混流（`--audio-delivery mux` 或 `both`），并可通过 `--no-suppress-speakers` 保留本机监听。
-  - **`Tier 2`（未验证确定性候选）**：由 `virtual_wasapi` 或 `c_abi_provider` 在未满足全部严格 `Tier 1` 条件时产出（例如多流中间件中途重建流）。若未检测到活跃可虚拟化渲染流，确定性音频启动会直接报错拒绝（除非显式传入 `--allow-video-only-on-audio-unavailable`）。多轨混成单音轨需显式传入 `--audio-mix-policy explicit_mix`。
-- **`process_loopback` 墙钟参考（`Tier 3`）**：在实时音频路径（`--audio-mode realtime` 或 `--pacing realtime`）下启用 Windows 进程树回环（需 **Windows 11 / Server 2022 `Build 20348+`**）；若要混流（`mux`/`both`）需显式传入 `--allow-unverified-audio-mux`。
+  - **`Tier 2`（未验证确定性候选）**：由 `virtual_wasapi` 或 `c_abi_provider` 在未满足全部严格 `Tier 1` 条件时产出（例如多流中间件中途重建流）。显式 `--audio-mode deterministic` 默认只接受 `Tier 1`，落到 `Tier 2` 会导致会话失败；接受 `Tier 2` 需传入 `--audio-max-tier tier2`，若要混流还需加 `--allow-unverified-audio-mux`。`--allow-video-only-on-audio-unavailable` 仅处理“未观察到活跃渲染流”的分支；若已观察到流但全部不可虚拟化，确定性启动仍会拒绝。多轨混成单音轨需显式传入 `--audio-mix-policy explicit_mix`。
+- **`process_loopback` 墙钟参考（`Tier 3`）**：显式传入 `--audio-mode realtime`，或 `--audio-mode auto` 搭配 `--pacing realtime` 时自动选择 Windows 进程树回环（需 **Windows 11 / Server 2022 `Build 20348+`**）；若要混流（`mux`/`both`）需显式传入 `--allow-unverified-audio-mux`。
 - **按 `--audio-delivery` 区分的交付产物**：
   - `wav`（默认）：保留独立 `<output>.master.wav`（确定性）或 `<output>.proc_audio.wav`（进程回环）+ `<output>.audio.json`。
   - `mux`：使用显式指定的 `--audio-codec` 混流进视频容器，成功后删除临时 `.wav`（保留 `<output>.audio.json`）。
@@ -133,13 +133,13 @@ python -X utf8 .\host\uecap_agent.py status
 ### 4. D3D12/D3D11 硬件编码与色彩空间判定
 - **显存内 NVENC 零拷贝（NVIDIA）**：要求 **NVENC API `13.0+`** 及对应设备/编解码/共享资源能力与实时 DXGI 显存预算；原始画面留在显存内（仍可能执行 GPU 内复制与格式转换），支持 `AV1`、`HEVC 10-bit`、`H.264`（`4:2:0` / `4:4:4`）。
 - **按厂商排序的回读回退链**：零拷贝不可用或关闭时，回读管线按当前显卡厂商排序探测 FFmpeg 硬件编码器（NVIDIA 仍优先尝试 FFmpeg NVENC，其余厂商对应 AMD AMF / Intel QSV / Media Foundation），软件兜底为 `libx264`。
-- **双活跃 `DIRECT` 队列见证（DLSS-G Streamline / FSR3）**：优先基于创建、`ResizeBuffers` 或实时 `Present` 见证绑定呈现队列；若无法安全证明归属，则诚实返回 `ambiguous_multi_active_direct_queues`。
+- **双活跃 `DIRECT` 队列见证（DLSS-G Streamline / FSR3）**：优先基于创建、`ResizeBuffers1` 或实时 `Present` 见证绑定呈现队列；若无法安全证明归属，则诚实返回 `ambiguous_multi_active_direct_queues`。
 - **HDR10 与 10-bit SDR 判定优先级**：严格按 `手动 --source-color-space → 已观测 SetColorSpace1 → 引擎 HDR 探测（可用时）→ 像素格式默认值` 判定。`--preserve-hdr10` 仅在源被判为 HDR10 且 10-bit 编码器成功启动时保留 ST.2084 PQ（`BT.2020`）（回读 10-bit 初始化失败可回落至 NV12 SDR）。
 
 ### 5. 后台非侵入自动化、导演控制与可逆 LIFO 还原
 - **后台拉起与窗口防遮挡**：`--launch-mode background` 不抢占前台焦点启动游戏；`--window-mode unocclude_bottom` 执行 `SW_SHOWNOACTIVATE` + `HWND_BOTTOM`（注意 `HWND_BOTTOM` 本身无法保证不被最大化前台窗口遮挡，建议在 `Level 2` 会话中结合 `t.IdleWhenNotForeground=0`）。
 - **镜头与 Sequencer 导演控制（`Level 2`）**：支持 `tripod`（自带防切镜）、`wide`、`fixed`、`follow`、分段关键帧插值与可选 `ease` 缓动，以及 `LevelSequence` 的 `[start_frame, end_frame)` 区间裁剪（通过 `filter` / `sequence` / `actor_name` / `asset_name` 匹配，同时作用于当前匹配播放器及开启 `on_new_play: true` 后的后续播放）。会话级 `--camera-ctl-json` / `--sequence-ranges-json` 随会话结束自动还原；独立 `camera-ctl` / `sequence-ctl` 覆盖持续至显式还原。
-- **可逆 LIFO 状态还原**：在游戏主线程仍在线时，停录或 `restore-all` 按 LIFO 顺序还原 EngineGT 与镜头/序列覆盖（以遥测 `host_restored`、`engine_restore_pending`、`camseq_restore_failed` 为准；`clear_camera_fade: "force_clear"` 可调用 `StopCameraFade` 并依赖改前可读反射字段回滚）。窗口状态与宿主保存的 WASAPI 进程静音分别由 `window-ctl --mode restore` 与 `mute-process --mode restore` 还原。
+- **可逆 LIFO 状态还原**：在游戏主线程仍在线时，停录或 `restore-all` 按 LIFO 顺序还原 EngineGT 与镜头/序列覆盖（`restore-all` 返回镜头与序列状态并在未完全还原时报错 `restore_all_incomplete`；会话级的 `host_restored`、`engine_restore_pending`、`camseq_restore_failed` 可通过 `status` 查看；`clear_camera_fade: "force_clear"` 可调用 `StopCameraFade` 并依赖改前可读反射字段回滚）。窗口状态与宿主保存的 WASAPI 进程静音分别由 `window-ctl --mode restore` 与 `mute-process --mode restore` 还原。
 
 ---
 
@@ -185,7 +185,7 @@ sequenceDiagram
 | **原生 4K 高画质录制卡顿、掉帧** | OBS / 显卡录屏按现实墙钟抓屏，GPU 实时只有 12 FPS 时成片必然重复帧或抽搐。 | 锁定 `FixedFrameRate` + `--pacing game_tick` 有界 `GT ↔ RHI` 锁步（输出 `1–240 FPS`），并如实报告掉帧与 `tick_delta` 遥测。 |
 | **用 `slomo` 慢录导致声音变调或脱节** | 游戏音频按现实系统时钟填充 WASAPI 缓冲，慢放时音画速率失配。 | 在 `game_tick` 下通过进程内 `virtual_wasapi` 逐帧推进采样，经验证的单流 `AudioMixerXAudio2` 作品可产出原速 `Tier 1` 同步音轨。 |
 | **UE 5.4+ 满载录屏中段 `tick_delta=2` 合并跳帧** | `r.VSync=0` 且 `r.GTSyncType=0` 时，`r.OneFrameThreadLag=0` 仅等待 RenderThread，高负载尖峰下 RHIThread 滞后会合并 2 个逻辑 Tick。 | 在 `game_tick` 下启用 Layer-1 有界 `NotifyGameTick ↔ OnPresent` 追赶门控 + Layer-2 条件性 `r.GTSyncType=1` 防护。 |
-| **DLSS 帧生成 / FSR3 双队列抓屏异常** | Streamline（`sl.interposer`）与 FSR3 会在晚注入时引入双活跃 `DIRECT` 队列，朴素抓屏易误绑队列。 | 通过创建 / `ResizeBuffers` / 实时 `Present` 见证锁定真实呈现队列，无法安全证明时显式报 `ambiguous_multi_active_direct_queues`。 |
+| **DLSS 帧生成 / FSR3 双队列抓屏异常** | Streamline（`sl.interposer`）与 FSR3 会在晚注入时引入双活跃 `DIRECT` 队列，朴素抓屏易误绑队列。 | 通过创建 / `ResizeBuffers1` / 实时 `Present` 见证锁定真实呈现队列，无法安全证明时显式报 `ambiguous_multi_active_direct_queues`。 |
 | **Windows 开启 HDR 下 10-bit SDR 录暗发灰** | 许多游戏在 HDR 桌面下创建 `R10G10B10A2_UNORM` 却输出 SDR，仅按像素格式猜测会误套 PQ 曲线。 | 按 `显式参数 → SetColorSpace1 → 引擎 HDR 探测 → 格式默认值` 优先级判定，再结合 `--preserve-hdr10` 请求 PQ 直通。 |
 | **后台录屏停帧或抢占桌面焦点** | 窗口被遮挡或最小化会触发 `DXGI_STATUS_OCCLUDED` 与引擎后台限帧。 | `--launch-mode background` + `--window-mode unocclude_bottom` + `t.IdleWhenNotForeground=0` 避免抢焦点并维持后台渲染。 |
 | **停录后游戏画质/镜头残留污染** | 手动改分辨率、锁镜头或关 HUD 后容易留下脏状态。 | 游戏主线程在线时通过 LIFO 撤销栈按逆序还原引擎与导演覆盖，并用 `host_restored` / `engine_restore_pending` 显式回报。 |
@@ -244,7 +244,7 @@ python -X utf8 .\host\uecap_agent.py record `
 > - `record` 对普通定长会话按目标片长约 `15×` 墙钟时间等待；极低实时帧率录制超长高帧率成片（如实时 `5 FPS` 录 `120 FPS`）请改用 `start` + 轮询 `wait`。
 
 ### 3. 快渲染：3 倍速超实时批量视频采集（仅视频，`Level 2`）
-在 `--pacing game_tick` 下解除垂直同步与 `t.MaxFPS` 限制（后台录制可按需补充 `"unfocused_fps_limit":0`；若检测到 `MovieSceneSlomoTrack`，有效倍率会回退至 `1.0×`）：
+在 `--pacing game_tick` 下解除垂直同步与 `t.MaxFPS` 限制（后台录制可按需补充 `"unfocused_fps_limit":0`；若场景中发现 `MovieSceneSlomoTrack` 对象，有效倍率会回退至 `1.0×`）：
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\fast_batch_60fps.mp4" `
@@ -254,7 +254,7 @@ python -X utf8 .\host\uecap_agent.py record `
 ```
 
 ### 4. 实时游玩零拷贝录屏（请求 HDR10 直通 + `Tier 3` 进程音频）
-源画面判为 HDR10 且 10-bit 编码器启动成功时保留 ST.2084 PQ（`BT.2020`），请在终态 JSON 的 `ffprobe` 字段核对实际编码器与 `bt2020` / `smpte2084` / 10-bit 像素格式（`Tier 3` 进程回环需 Windows 11 / Server 2022 `Build 20348+`）：
+源画面判为 HDR10 且 10-bit 编码器启动成功时保留 ST.2084 PQ（`BT.2020`），请在终态 JSON 顶层 `active_encoder` 核对实际编码器，并在 `ffprobe` 字段核对 `bt2020` / `smpte2084` / 10-bit 像素格式（`Tier 3` 进程回环需 Windows 11 / Server 2022 `Build 20348+`）：
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\gameplay_hdr10.mp4" `
@@ -277,7 +277,7 @@ python -X utf8 .\host\uecap_agent.py `
 ```
 
 ### 6. 锁定机位、Sequencer 区间裁剪与状态还原（`Level 2`）
-- **独立命令覆盖**（`camera-ctl`、`sequence-ctl`）会持续生效直到执行 `restore-camera` 或 `restore-all`。
+- **独立命令覆盖**会持续生效直至显式还原：`restore-camera` 仅还原持久 `camera-ctl` 镜头覆盖（不会清除 `sequence-ctl` 区间），需连同引擎与镜头/序列一并还原时使用 `restore-all`。
 - **会话级覆盖**（随 `start` / `record` 传入 `--camera-ctl-json` 对象或 `--sequence-ranges-json` 数组/对象）会在该录制会话结束时自动还原。
 
 ```powershell
@@ -294,8 +294,10 @@ python -X utf8 .\host\uecap_agent.py record `
   --camera-ctl-json '{"mode":"tripod","fov":65}' `
   --sequence-ranges-json '[{"filter":"BossIntro","start_frame":30,"end_frame":180,"on_new_play":true}]'
 
-# 按 LIFO 顺序还原引擎与镜头/序列覆盖（核对回包 host_restored / engine_restore_pending）
+# 按 LIFO 顺序一并还原引擎与镜头/序列覆盖（核对回包 ok: true；未完全还原时报错 restore_all_incomplete）
 python -X utf8 .\host\uecap_agent.py restore-all
+# 按需查询会话状态核对 host_restored / engine_restore_pending
+python -X utf8 .\host\uecap_agent.py status
 # 窗口状态与宿主保存的 WASAPI 静音按需分别还原
 python -X utf8 .\host\uecap_agent.py window-ctl --mode restore
 python -X utf8 .\host\uecap_agent.py mute-process --mode restore
@@ -338,12 +340,20 @@ start = pipe_rpc(PIPE, {
 assert start.get("ok"), f"启动失败: {start}"
 sid = start["session_id"]
 
-while True:
+deadline = time.monotonic() + 300.0
+while time.monotonic() < deadline:
     cur = pipe_rpc(PIPE, {"op": "wait", "timeout_ms": 5000}, timeout_s=15.0)
-    if cur.get("session_id") == sid and cur.get("state") in ("completed", "failed", "idle"):
+    if cur.get("session_id") != sid:
+        raise RuntimeError(f"会话 {sid} 已被 {cur.get('session_id')} 替换: {cur}")
+    state = cur.get("state")
+    if state == "completed" and cur.get("ok"):
         print(cur)
         break
+    if state in ("failed", "idle") or (state == "completed" and not cur.get("ok")):
+        raise RuntimeError(f"录制会话 {sid} 未成功完成: {cur}")
     time.sleep(0.1)
+else:
+    raise TimeoutError(f"等待会话 {sid} 超时")
 ```
 
 核心 RPC 指令包括：`status`、`probe_encoders`、`start`、`wait`、`stop`、`window_ctl`、`camera_ctl`、`camera_status`、`sequence_ctl`、`trigger_timeline`、`restore_camera`、`restore_all`、`audio_start`、`audio_stop`、`audio_status`。
