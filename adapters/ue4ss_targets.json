@@ -1,0 +1,68 @@
+{
+  "schema_version": 2,
+  "abi_families": [
+    {
+      "id": "ue4ss_v3_msvc143_md",
+      "cmake_profile": "ue4ss_v3_msvc143_md",
+      "crt": "MD",
+      "cpp_user_mod_base_size": 192,
+      "cpp_user_mod_base_vtable_slots": 16,
+      "fcallback_options_size": 72,
+      "std_function_size": 64,
+      "fstring_size": 16,
+      "description": "Universal Release MSVC v143+ /MD RE-UE4SS v3.x & v4.x family (dynamic 10..32 slot verifier: Level 1 on official v3.0.1, Level 2 on v3.0.1-dev / Experimental / v4.0.0)",
+      "verified_upstream_refs": [
+        {
+          "name": "ue4ss-v3.0.1-official-compat",
+          "repo": "UE4SS-RE/RE-UE4SS",
+          "commit": "d935b5b23bac03b65c14ae38382b02007204cc2e",
+          "expected_vtable_slots": 10,
+          "expected_bridge_level": 1,
+          "has_register_on_unreal_init": false,
+          "release_zip_url": "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v3.0.1/UE4SS_v3.0.1.zip",
+          "release_zip_sha256": "4b47d4bceddd2f561a4e395bfa00924ccfc945af576a2d0c613e6537846c57ec"
+        },
+        {
+          "name": "ue4ss-v3.0.1-dev-201ceabf",
+          "repo": "UE4SS-RE/RE-UE4SS",
+          "commit": "201ceabfbcad159ac3505d7da3918709febf1499",
+          "expected_vtable_slots": 16,
+          "expected_bridge_level": 2,
+          "has_register_on_unreal_init": false,
+          "release_zip_url": "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/experimental/UE4SS_v3.0.1-1126-g201ceabf.zip",
+          "release_zip_sha256": "5a74e232804ac166fbeade336ef2163f9dd31610316a0c6d9706c3f3b0b3e6f3"
+        },
+        {
+          "name": "ue4ss-experimental-560411f1",
+          "repo": "UE4SS-RE/RE-UE4SS",
+          "commit": "560411f18512b6c9395285e55624de4b91a2c45b",
+          "expected_vtable_slots": 16,
+          "expected_bridge_level": 2,
+          "has_register_on_unreal_init": true,
+          "release_zip_url": "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/experimental2/UE4SS_v3.0.1-1218-g560411f1.zip",
+          "release_zip_sha256": "1a0e35d50b339497f666db1fce308b9cc00b93c6f4d6e2b5a21217b70a58b6ad"
+        },
+        {
+          "name": "ue4ss-v4.0.0-official",
+          "repo": "UE4SS-RE/RE-UE4SS",
+          "commit": "30afe5fff94a94c2313e220b2002059a080da9a0",
+          "expected_vtable_slots": 16,
+          "expected_bridge_level": 2,
+          "has_register_on_unreal_init": true,
+          "release_zip_url": "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/v4.0.0/UE4SS_v4.0.0.zip",
+          "release_zip_sha256": "251ad0d1381a241750e036f5918cbf2b5d7ec58ebc608cb2dd09d459d0c81e45"
+        },
+        {
+          "name": "ue4ss-experimental-235d248e",
+          "repo": "UE4SS-RE/RE-UE4SS",
+          "commit": "235d248e619de7dfe5f6dde56df6408323d6ea4b",
+          "expected_vtable_slots": 16,
+          "expected_bridge_level": 2,
+          "has_register_on_unreal_init": true,
+          "release_zip_url": "https://github.com/UE4SS-RE/RE-UE4SS/releases/download/experimental2/UE4SS_v4.0.0-29-g235d248e.zip",
+          "release_zip_sha256": "3fe8533f85f4b07adf435b002bffe33ce884186365350d312859801879c492d8"
+        }
+      ]
+    }
+  ]
+}

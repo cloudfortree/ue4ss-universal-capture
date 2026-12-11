@@ -1,0 +1,18 @@
+# Python & editor caches
+__pycache__/
+*.py[cod]
+.vs/
+.vscode/
+
+# Runtime Named Pipe / inline scratch state
+/capture/
+/Mods/UECapture/capture/
+
+# CMake / Ninja build outputs & local verification logs
+/build/
+
+# Local-only review & handoff workspaces
+/AGENTS.md
+/AGENTS.override.md
+/references/
+/handoffs/

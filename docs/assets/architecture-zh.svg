@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="430" viewBox="0 0 960 430" role="img" aria-label="UECapture 纯 C++ 进程内录制与控制架构">
+  <defs>
+    <style>
+      .t { font-family: "Microsoft YaHei", "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      .m { font-family: "JetBrains Mono", Consolas, "Cascadia Mono", monospace; }
+    </style>
+    <marker id="arrW" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#FFFFFF"/>
+    </marker>
+    <marker id="arrG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M1 1.5 L8.5 5 L1 8.5 Z" fill="#A1A1AA"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Dark Monochrome Card -->
+  <rect x="2" y="2" width="956" height="426" rx="16" fill="#0B0B0D" stroke="#323238" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="38" class="t" font-size="18" font-weight="700" fill="#FFFFFF">UECapture 系统架构：单文件纯 C++ 进程内采集与导演控制管线</text>
+  <text x="28" y="59" class="t" font-size="12.5" fill="#A1A1AA">零引擎头文件耦合 · 启动期动态探测 10–32 槽 UE4SS ABI（覆盖 UE 4.07 – 5.8+） · 停录/异常严格 LIFO 还原</text>
+  <line x1="28" y1="73" x2="932" y2="73" stroke="#242429" stroke-width="1"/>
+
+  <!-- Top Control Plane -->
+  <rect x="24" y="88" width="414" height="66" rx="10" fill="#141418" stroke="#52525B" stroke-width="1.2"/>
+  <rect x="38" y="100" width="90" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="83" y="114" text-anchor="middle" class="t" font-size="10.5" font-weight="700" fill="#0A0A0A">外部调度层</text>
+  <text x="138" y="114" class="m" font-size="11.5" font-weight="700" fill="#FFFFFF">host/uecap_agent.py / 自定义脚本</text>
+  <text x="38" y="138" class="t" font-size="11" fill="#A1A1AA">命令行自动化 · 后台无感拉起 · 窗口防遮挡降频 · doctor / probe</text>
+
+  <!-- Named Pipe Connector -->
+  <line x1="438" y1="121" x2="508" y2="121" stroke="#FFFFFF" stroke-width="1.8" marker-end="url(#arrW)"/>
+  <text x="473" y="112" text-anchor="middle" class="m" font-size="10" fill="#E4E4E7">JSON RPC</text>
+
+  <!-- Mod Entry Box -->
+  <rect x="512" y="88" width="424" height="66" rx="10" fill="#18181D" stroke="#FFFFFF" stroke-width="1.4"/>
+  <rect x="526" y="100" width="110" height="20" rx="4" fill="#FFFFFF"/>
+  <text x="581" y="114" text-anchor="middle" class="t" font-size="10.5" font-weight="700" fill="#0A0A0A">UE4SS C++ 插件</text>
+  <text x="646" y="114" class="m" font-size="11.5" font-weight="700" fill="#FFFFFF">Mods/UECapture/dlls/main.dll</text>
+  <text x="526" y="138" class="m" font-size="10" fill="#D4D4D8">\\.\pipe\ue4ss_capture_&lt;PID&gt; · L2 (16槽) / L1 (10槽)</text>
+
+  <!-- Vertical Fan-out Connectors -->
+  <line x1="730" y1="154" x2="730" y2="174" stroke="#71717A" stroke-width="1.5"/>
+  <line x1="176" y1="174" x2="784" y2="174" stroke="#71717A" stroke-width="1.5"/>
+  <line x1="176" y1="174" x2="176" y2="190" stroke="#FFFFFF" stroke-width="1.5" marker-end="url(#arrW)"/>
+  <line x1="480" y1="174" x2="480" y2="190" stroke="#FFFFFF" stroke-width="1.5" marker-end="url(#arrW)"/>
+  <line x1="784" y1="174" x2="784" y2="190" stroke="#FFFFFF" stroke-width="1.5" marker-end="url(#arrW)"/>
+
+  <!-- Pillar 1: GameThread & Director -->
+  <rect x="24" y="194" width="292" height="156" rx="10" fill="#131317" stroke="#3F3F46" stroke-width="1.2"/>
+  <text x="40" y="218" class="t" font-size="13" font-weight="700" fill="#FFFFFF">1. 游戏主线程与导演控制 (Level 2)</text>
+  <line x1="40" y1="227" x2="300" y2="227" stroke="#27272D" stroke-width="1"/>
+  <text x="40" y="248" class="t" font-size="11.5" fill="#E4E4E7">• FixedFrameRate 慢渲染 / 快渲染锁步</text>
+  <text x="40" y="268" class="t" font-size="11.5" fill="#E4E4E7">• 有界零死锁 GT↔RHI 追赶门控</text>
+  <text x="40" y="288" class="t" font-size="11.5" fill="#E4E4E7">• r.GTSyncType=1 与后台防降频保护</text>
+  <text x="40" y="308" class="t" font-size="11.5" fill="#E4E4E7">• 机位固定 / 跟随 / 关键帧轨道 / 防切镜</text>
+  <text x="40" y="328" class="t" font-size="11.5" fill="#E4E4E7">• Sequencer 区间裁剪与 LIFO 状态回滚</text>
+
+  <!-- Pillar 2: Video Pipeline -->
+  <rect x="334" y="194" width="292" height="156" rx="10" fill="#131317" stroke="#3F3F46" stroke-width="1.2"/>
+  <text x="350" y="218" class="t" font-size="13" font-weight="700" fill="#FFFFFF">2. 视频采集与显存零拷贝编码</text>
+  <line x1="350" y1="227" x2="610" y2="227" stroke="#27272D" stroke-width="1"/>
+  <text x="350" y="248" class="t" font-size="11.5" fill="#E4E4E7">• DXGI D3D12 / D3D11 SwapChain 拦截</text>
+  <text x="350" y="268" class="t" font-size="11.5" fill="#E4E4E7">• 兼容 DLSS 帧生成与 FSR3 双队列</text>
+  <text x="350" y="288" class="t" font-size="11.5" fill="#E4E4E7">• 显存内 NVENC：AV1 / HEVC 10bit / H.264</text>
+  <text x="350" y="308" class="t" font-size="11.5" fill="#E4E4E7">• HDR10 (BT.2020 PQ) 与 10bit SDR 鉴别</text>
+  <text x="350" y="328" class="t" font-size="11.5" fill="#E4E4E7">• 自动回退：NVENC → AMF → QSV → MF → x264</text>
+
+  <!-- Pillar 3: Audio Engine -->
+  <rect x="644" y="194" width="292" height="156" rx="10" fill="#131317" stroke="#3F3F46" stroke-width="1.2"/>
+  <text x="660" y="218" class="t" font-size="13" font-weight="700" fill="#FFFFFF">3. 确定性音频与诚实分级校验</text>
+  <line x1="660" y1="227" x2="920" y2="227" stroke="#27272D" stroke-width="1"/>
+  <text x="660" y="248" class="t" font-size="11.5" fill="#E4E4E7">• virtual_wasapi 进程内虚拟时钟驱动</text>
+  <text x="660" y="268" class="t" font-size="11.5" fill="#E4E4E7">• Tier 1：AudioMixer 逐帧零漂移采样</text>
+  <text x="660" y="288" class="t" font-size="11.5" fill="#E4E4E7">• 支持录制期本机硬件监听回灌</text>
+  <text x="660" y="308" class="t" font-size="11.5" fill="#E4E4E7">• Wwise / FMOD 多流诚实降级 Tier 2/3</text>
+  <text x="660" y="328" class="t" font-size="11.5" fill="#E4E4E7">• Tier 3 进程内回环 + 预留 C-ABI 扩展槽</text>
+
+  <!-- Output Bar -->
+  <line x1="176" y1="350" x2="176" y2="368" stroke="#A1A1AA" stroke-width="1.5" marker-end="url(#arrG)"/>
+  <line x1="480" y1="350" x2="480" y2="368" stroke="#A1A1AA" stroke-width="1.5" marker-end="url(#arrG)"/>
+  <line x1="784" y1="350" x2="784" y2="368" stroke="#A1A1AA" stroke-width="1.5" marker-end="url(#arrG)"/>
+
+  <rect x="24" y="372" width="912" height="40" rx="8" fill="#18181D" stroke="#52525B" stroke-width="1.2"/>
+  <text x="480" y="397" text-anchor="middle" class="t" font-size="12" fill="#FFFFFF">交付产物：output.mp4 / .mkv（音画封装成片）  +  output.wav（无损母带）  +  output.audio.json 诚实校验侧车</text>
+</svg>

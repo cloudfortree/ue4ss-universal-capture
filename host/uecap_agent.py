@@ -1,0 +1,3105 @@
+#!/usr/bin/env python3
+"""uecap_agent.py: Pure-C++ Zero-Lua-Contention Host CLI & Python SDK for UE4SS Universal Capture.
+
+Communicates directly with `Mods/UECapture/dlls/main.dll` inside the running UE4/UE5 process over
+Win32 Named Pipe (`\\\\.\\pipe\\ue4ss_capture_<PID>`), with zero Lua script overhead or disk JSON relays.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+from fractions import Fraction
+import math
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from typing import Any
+import uuid
+import winreg
+
+GENERIC_READ = 0x80000000
+GENERIC_WRITE = 0x40000000
+OPEN_EXISTING = 3
+PIPE_READMODE_MESSAGE = 0x00000002
+INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+ERROR_MORE_DATA = 234
+ERROR_PIPE_BUSY = 231
+SW_SHOWNOACTIVATE = 4
+HWND_BOTTOM = 1
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_NOACTIVATE = 0x0010
+SWP_ASYNCWINDOWPOS = 0x4000
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_PIPE_WAIT_EXISTS_NMPWAIT_NOWAIT = 0x00000001
+DEFAULT_START_RPC_TIMEOUT_S = 60.0
+DEFAULT_AUDIO_START_RPC_TIMEOUT_S = 30.0
+
+
+class CaptureError(RuntimeError):
+    pass
+
+
+def _find_ffmpeg_tool(name: str) -> str | None:
+    env_p = os.environ.get("UECAP_FFMPEG_PATH")
+    if env_p and Path(env_p).is_file():
+        cand = Path(env_p).with_name(name)
+        if cand.is_file():
+            return str(cand)
+    found = shutil.which(name)
+    if found:
+        return found
+    candidates: list[Path] = []
+    for env_key in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        base = os.environ.get(env_key)
+        if base:
+            candidates.append(Path(base) / "ffmpeg" / "bin")
+    candidates.append(Path(r"C:\ffmpeg\bin"))
+    seen: set[str] = set()
+    for d in candidates:
+        key = str(d).lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        p = d / name
+        if p.is_file():
+            return str(p)
+    return None
+
+
+_CAPTURE_PIPE_PREFIX = "ue4ss_capture_"
+_ACF_KV_RE = re.compile(r'"([^"\\]+)"\s+"((?:[^"\\]|\\.)*)"')
+
+
+class _UnicodeString(ctypes.Structure):
+    _fields_ = [
+        ("Length", wintypes.USHORT),
+        ("MaximumLength", wintypes.USHORT),
+        ("Buffer", ctypes.c_size_t),
+    ]
+
+
+class _Win32FindDataW(ctypes.Structure):
+    _fields_ = [
+        ("dwFileAttributes", wintypes.DWORD),
+        ("ftCreationTime", wintypes.FILETIME),
+        ("ftLastAccessTime", wintypes.FILETIME),
+        ("ftLastWriteTime", wintypes.FILETIME),
+        ("nFileSizeHigh", wintypes.DWORD),
+        ("nFileSizeLow", wintypes.DWORD),
+        ("dwReserved0", wintypes.DWORD),
+        ("dwReserved1", wintypes.DWORD),
+        ("cFileName", wintypes.WCHAR * 260),
+        ("cAlternateFileName", wintypes.WCHAR * 14),
+    ]
+
+
+class _Guid(ctypes.Structure):
+    _fields_ = [
+        ("Data1", wintypes.UINT),
+        ("Data2", wintypes.USHORT),
+        ("Data3", wintypes.USHORT),
+        ("Data4", ctypes.c_ubyte * 8),
+    ]
+
+    @classmethod
+    def from_uuid_str(cls, text: str) -> "_Guid":
+        u = uuid.UUID(text)
+        g = cls()
+        g.Data1 = u.time_low
+        g.Data2 = u.time_mid
+        g.Data3 = u.time_hi_version
+        raw = u.bytes_le[8:16]
+        for i in range(8):
+            g.Data4[i] = raw[i]
+        return g
+
+
+class _ProcessEntry32W(ctypes.Structure):
+    _fields_ = [
+        ("size", wintypes.DWORD), ("usage", wintypes.DWORD), ("pid", wintypes.DWORD),
+        ("heap", ctypes.c_size_t), ("module", wintypes.DWORD), ("threads", wintypes.DWORD),
+        ("parent", wintypes.DWORD), ("priority", wintypes.LONG), ("flags", wintypes.DWORD),
+        ("exe", wintypes.WCHAR * 260),
+    ]
+
+
+def _enumerate_capture_pipe_pids() -> set[int]:
+    """Enumerate PIDs currently exposing `\\\\.\\pipe\\ue4ss_capture_<PID>` via Win32 FindFirstFileW."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.FindFirstFileW.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(_Win32FindDataW)]
+    k32.FindFirstFileW.restype = wintypes.HANDLE
+    k32.FindNextFileW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_Win32FindDataW)]
+    k32.FindNextFileW.restype = wintypes.BOOL
+    k32.FindClose.argtypes = [wintypes.HANDLE]
+    k32.FindClose.restype = wintypes.BOOL
+
+    pids: set[int] = set()
+    wfd = _Win32FindDataW()
+    handle = k32.FindFirstFileW(r"\\.\pipe\ue4ss_capture_*", ctypes.byref(wfd))
+    if handle in (None, INVALID_HANDLE_VALUE):
+        return pids
+    try:
+        while True:
+            name = wfd.cFileName
+            if name.startswith(_CAPTURE_PIPE_PREFIX):
+                suffix = name[len(_CAPTURE_PIPE_PREFIX):]
+                if suffix.isdigit():
+                    pids.add(int(suffix))
+            if not k32.FindNextFileW(wintypes.HANDLE(handle), ctypes.byref(wfd)):
+                break
+    finally:
+        k32.FindClose(wintypes.HANDLE(handle))
+    return pids
+
+
+def _pipe_exists_fast(pipe_path: str) -> bool:
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    k32.WaitNamedPipeW.restype = wintypes.BOOL
+    if k32.WaitNamedPipeW(pipe_path, _PIPE_WAIT_EXISTS_NMPWAIT_NOWAIT):
+        return True
+    return ctypes.get_last_error() == ERROR_PIPE_BUSY
+
+
+def _query_process_cmdline_checked(pid: int) -> tuple[str, str, bool]:
+    """Query process executable path, command line, and whether cmdline read succeeded without PowerShell/WMI."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.QueryFullProcessImageNameW.argtypes = [
+        wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD)
+    ]
+    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
+    ntdll.NtQueryInformationProcess.argtypes = [
+        wintypes.HANDLE, wintypes.ULONG, ctypes.c_void_p, wintypes.ULONG, ctypes.POINTER(wintypes.ULONG)
+    ]
+    ntdll.NtQueryInformationProcess.restype = wintypes.ULONG
+
+    h_proc = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not h_proc:
+        return "", "", False
+    handle = wintypes.HANDLE(h_proc)
+    try:
+        exe_buf = ctypes.create_unicode_buffer(1024)
+        exe_len = wintypes.DWORD(len(exe_buf))
+        exe_path = ""
+        if k32.QueryFullProcessImageNameW(handle, 0, exe_buf, ctypes.byref(exe_len)):
+            exe_path = exe_buf.value
+
+        cmdline = ""
+        cmdline_ok = False
+        buf_size = 4096
+        for _ in range(2):
+            raw = ctypes.create_string_buffer(buf_size)
+            ret_len = wintypes.ULONG(0)
+            status = ntdll.NtQueryInformationProcess(handle, 60, raw, buf_size, ctypes.byref(ret_len))
+            if status == 0:
+                us = _UnicodeString.from_buffer_copy(raw.raw[: ctypes.sizeof(_UnicodeString)])
+                base_addr = ctypes.addressof(raw)
+                if us.Length == 0:
+                    cmdline_ok = True
+                elif us.Length > 0 and us.Buffer >= base_addr and (us.Buffer - base_addr + us.Length) <= buf_size:
+                    cmdline = ctypes.wstring_at(us.Buffer, us.Length // 2)
+                    cmdline_ok = True
+                break
+            if status in (0xC0000004, 0xC0000023, 0x80000005) and ret_len.value > buf_size and ret_len.value <= 1_048_576:
+                buf_size = ret_len.value + 64
+                continue
+            break
+        return exe_path, cmdline, cmdline_ok
+    finally:
+        k32.CloseHandle(handle)
+
+
+def _query_process_image_and_cmdline(pid: int) -> tuple[str, str]:
+    """Query process executable path and command line without spawning PowerShell/WMI."""
+    exe_path, cmdline, _ = _query_process_cmdline_checked(pid)
+    return exe_path, cmdline
+
+
+def _iter_toolhelp_processes() -> list[tuple[int, int, str]]:
+    """Snapshot all running `(pid, parent_pid, exe_name)` tuples via native CreateToolhelp32Snapshot."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
+    k32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    k32.Process32FirstW.restype = wintypes.BOOL
+    k32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_ProcessEntry32W)]
+    k32.Process32NextW.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    snap = k32.CreateToolhelp32Snapshot(2, 0)
+    if snap in (None, INVALID_HANDLE_VALUE):
+        return []
+    rows: list[tuple[int, int, str]] = []
+    handle = wintypes.HANDLE(snap)
+    try:
+        entry = _ProcessEntry32W(size=ctypes.sizeof(_ProcessEntry32W))
+        ok = k32.Process32FirstW(handle, ctypes.byref(entry))
+        while ok:
+            rows.append((int(entry.pid), int(entry.parent), str(entry.exe)))
+            ok = k32.Process32NextW(handle, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(handle)
+    return rows
+
+
+def _find_ue4ss_dir(exe_path: Path) -> tuple[Path, bool]:
+    """Resolve `ue4ss` directory for both nested (`<exe>/ue4ss`) and flat (`<exe>/UE4SS.dll`) layouts."""
+    exe_dir = exe_path.parent
+    nested = exe_dir / "ue4ss"
+    if (nested / "UE4SS.dll").is_file() or (nested / "Mods" / "UECapture").is_dir():
+        return nested, True
+    if (exe_dir / "UE4SS.dll").is_file() or (exe_dir / "Mods" / "UECapture").is_dir():
+        return exe_dir, True
+    return nested, False
+
+
+def _derive_project_name(exe_path: Path, pipe_status: dict[str, Any] | None = None) -> str:
+    if pipe_status and isinstance(pipe_status.get("project"), str) and pipe_status["project"].strip():
+        return pipe_status["project"].strip()
+    project = exe_path.stem
+    for suf in ("-Win64-Shipping", "-Win64-Test", "-Win64-DebugGame", "-Win64-Debug", "-Win64-Development"):
+        if project.lower().endswith(suf.lower()):
+            project = project[: -len(suf)]
+            return project
+    parts_lower = [p.lower() for p in exe_path.parts]
+    for idx in range(1, len(parts_lower)):
+        if parts_lower[idx] == "binaries":
+            return exe_path.parts[idx - 1]
+    return project or exe_path.parent.name
+
+
+def discover_ue_game_processes() -> list[dict[str, Any]]:
+    """Discover running UE4/UE5 processes via native Toolhelp32 + Named Pipe enumeration (pipe-first, layout-agnostic)."""
+    pipe_pids = _enumerate_capture_pipe_pids()
+    snap_rows = _iter_toolhelp_processes()
+    results: list[dict[str, Any]] = []
+
+    for pid, _ppid, proc_name in snap_rows:
+        if pid <= 4:
+            continue
+        has_pipe_hint = pid in pipe_pids
+        exe_str, cmdline, cmdline_ok = _query_process_cmdline_checked(pid)
+        if not exe_str and not has_pipe_hint:
+            continue
+
+        exe = Path(exe_str) if exe_str else Path(proc_name)
+        name = exe.name or proc_name
+        if "crashpad" in name.lower():
+            continue
+
+        lower_parts = [p.lower() for p in exe.parts]
+        is_std_ue_layout = bool(exe_str) and ("\\binaries\\win64\\" in exe_str.lower())
+        if is_std_ue_layout and not has_pipe_hint:
+            if exe.parent.parent.parent.name == "Engine" or "plugins" in lower_parts:
+                continue
+
+        ue4ss_dir_path, has_ue4ss_marker = _find_ue4ss_dir(exe) if exe_str else (Path("ue4ss"), False)
+        pipe_path = rf"\\.\pipe\{_CAPTURE_PIPE_PREFIX}{pid}"
+        pipe_present = has_pipe_hint or ((is_std_ue_layout or has_ue4ss_marker) and _pipe_exists_fast(pipe_path))
+        if not (pipe_present or is_std_ue_layout or has_ue4ss_marker):
+            continue
+
+        pipe_alive = False
+        swapchain_active = False
+        st: dict[str, Any] | None = None
+        if pipe_present:
+            try:
+                st = pipe_rpc(pipe_path, {"op": "status"}, timeout_s=0.6)
+                pipe_alive = bool(st.get("pid") == pid)
+                swapchain_active = (st.get("rhi") in ("D3D12", "D3D11")) and int(st.get("swapchain_width") or 0) >= 64
+            except Exception:
+                st = None
+
+        results.append({
+            "pid": pid,
+            "name": name,
+            "exe": str(exe) if exe_str else name,
+            "project": _derive_project_name(exe, st),
+            "cmdline": cmdline,
+            "cmdline_ok": cmdline_ok,
+            "pipe": pipe_path,
+            "pipe_alive": pipe_alive,
+            "swapchain_active": swapchain_active,
+            "ue4ss_dir": str(ue4ss_dir_path),
+        })
+
+    results.sort(key=lambda item: (not item["swapchain_active"], not item["pipe_alive"], item["pid"]))
+    return results
+
+
+def _parse_acf_top_level_kv(text: str) -> dict[str, str]:
+    """Parse Steam VDF/ACF text and return only top-level key/value pairs of AppState (ignores nested sub-blocks)."""
+    tokens: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+            continue
+        if ch == "/" and i + 1 < n and text[i + 1] == "/":
+            nl = text.find("\n", i + 2)
+            i = n if nl < 0 else nl + 1
+            continue
+        if ch in ("{", "}"):
+            tokens.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            i += 1
+            buf: list[str] = []
+            while i < n:
+                c = text[i]
+                if c == "\\" and i + 1 < n:
+                    buf.append(text[i + 1])
+                    i += 2
+                    continue
+                if c == '"':
+                    i += 1
+                    break
+                buf.append(c)
+                i += 1
+            tokens.append("".join(buf))
+            continue
+        j = i
+        while j < n and not text[j].isspace() and text[j] not in ("{", "}", '"'):
+            j += 1
+        tokens.append(text[i:j])
+        i = j
+
+    out: dict[str, str] = {}
+    ti = 0
+    tn = len(tokens)
+    target_depth = 0
+    if tn >= 2 and tokens[0].lower() == "appstate" and tokens[1] == "{":
+        ti = 2
+        target_depth = 1
+    depth = target_depth
+    while ti < tn:
+        tok = tokens[ti]
+        if tok == "{":
+            depth += 1
+            ti += 1
+            continue
+        if tok == "}":
+            depth -= 1
+            if depth < target_depth:
+                break
+            ti += 1
+            continue
+        if ti + 1 < tn:
+            nxt = tokens[ti + 1]
+            if nxt == "{":
+                depth += 1
+                ti += 2
+                continue
+            if nxt != "}":
+                if depth == target_depth:
+                    out[tok.lower()] = nxt
+                ti += 2
+                continue
+        ti += 1
+    return out
+
+
+def _detect_steam_app_id_for_exe(exe_path: Path) -> str | None:
+    """Walk upward from `exe_path` to `steamapps/common/<installdir>` and match `appmanifest_*.acf`."""
+    candidates: list[Path] = [Path(os.path.abspath(str(exe_path)))]
+    try:
+        resolved = exe_path.resolve()
+        if resolved != candidates[0]:
+            candidates.append(resolved)
+    except OSError:
+        pass
+
+    installdir_target: str | None = None
+    steamapps_dir: Path | None = None
+    for cand in candidates:
+        prev = cand
+        cur = cand.parent
+        while cur != cur.parent:
+            if cur.name.lower() == "common" and cur.parent.name.lower() == "steamapps":
+                installdir_target = prev.name
+                steamapps_dir = cur.parent
+                break
+            prev = cur
+            cur = cur.parent
+        if installdir_target and steamapps_dir:
+            break
+
+    if not installdir_target or not steamapps_dir or not steamapps_dir.is_dir():
+        return None
+
+    for acf in sorted(steamapps_dir.glob("appmanifest_*.acf")):
+        try:
+            text = acf.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        kv = _parse_acf_top_level_kv(text)
+        if kv.get("installdir", "").casefold() == installdir_target.casefold():
+            appid = kv.get("appid", "").strip()
+            if appid.isdigit() and appid != "0":
+                return appid
+    return None
+
+
+def _get_foreground_hwnd() -> int:
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    return int(user32.GetForegroundWindow() or 0)
+
+
+def _is_pid_foreground(target_pids: set[int]) -> bool:
+    if not target_pids:
+        return False
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    fg = int(user32.GetForegroundWindow() or 0)
+    if not fg:
+        return False
+    fg_pid = wintypes.DWORD(0)
+    user32.GetWindowThreadProcessId(wintypes.HWND(fg), ctypes.byref(fg_pid))
+    return int(fg_pid.value) in target_pids
+
+
+def _push_pid_windows_to_bottom(
+    target_pids: set[int],
+    restore_fg_hwnd: int = 0,
+    *,
+    sync_zorder: bool = False,
+    diag: dict[str, Any] | None = None,
+) -> int:
+    """Push visible top-level windows belonging to `target_pids` to HWND_BOTTOM without activating."""
+    if not target_pids:
+        if diag is not None:
+            diag.update({"pushed": 0, "fg_restore_attempted": False, "fg_restore_ok": True})
+        return 0
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    enum_cb_t = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [enum_cb_t, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.IsIconic.argtypes = [wintypes.HWND]
+    user32.IsIconic.restype = wintypes.BOOL
+    user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.GetWindowLongW.restype = wintypes.LONG
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = wintypes.INT if hasattr(wintypes, "INT") else ctypes.c_int
+    user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wintypes.UINT]
+    user32.SetWindowPos.restype = wintypes.BOOL
+    user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
+    user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+    user32.SetForegroundWindow.restype = wintypes.BOOL
+
+    pushed = 0
+    pushed_hwnds: list[int] = []
+    skip_classes = {"ConsoleWindowClass", "PseudoConsoleWindow", "IME", "MSCTFIME UI"}
+    swp_flags = SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    if not sync_zorder:
+        swp_flags |= SWP_ASYNCWINDOWPOS
+
+    GWL_EXSTYLE = -20
+    WS_EX_TOPMOST = 0x00000008
+
+    @enum_cb_t
+    def _cb(hwnd, _lp):
+        nonlocal pushed
+        wpid = wintypes.DWORD(0)
+        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+        if int(wpid.value) not in target_pids:
+            return True
+        if not user32.IsWindowVisible(hwnd):
+            return True
+        if sync_zorder and user32.IsIconic(hwnd):
+            return True
+        cls = ctypes.create_unicode_buffer(128)
+        user32.GetClassNameW(hwnd, cls, len(cls))
+        if cls.value in skip_classes:
+            return True
+        if user32.SetWindowPos(hwnd, wintypes.HWND(HWND_BOTTOM), 0, 0, 0, 0, swp_flags):
+            if sync_zorder:
+                if user32.IsIconic(hwnd):
+                    return True
+                if (int(user32.GetWindowLongW(hwnd, GWL_EXSTYLE)) & WS_EX_TOPMOST) != 0:
+                    return True
+            pushed += 1
+            pushed_hwnds.append(int(hwnd))
+        return True
+
+    user32.EnumWindows(_cb, 0)
+
+    fg_restore_attempted = False
+    fg_restore_ok = True
+    if restore_fg_hwnd and user32.IsWindow(wintypes.HWND(restore_fg_hwnd)):
+        cur_fg = int(user32.GetForegroundWindow() or 0)
+        if cur_fg and cur_fg != restore_fg_hwnd:
+            fg_pid = wintypes.DWORD(0)
+            user32.GetWindowThreadProcessId(wintypes.HWND(cur_fg), ctypes.byref(fg_pid))
+            if int(fg_pid.value) in target_pids:
+                rest_pid = wintypes.DWORD(0)
+                user32.GetWindowThreadProcessId(wintypes.HWND(restore_fg_hwnd), ctypes.byref(rest_pid))
+                if int(rest_pid.value) not in target_pids:
+                    fg_restore_attempted = True
+                    restored = bool(user32.SetForegroundWindow(wintypes.HWND(restore_fg_hwnd)))
+                    fg_restore_ok = restored and (int(user32.GetForegroundWindow() or 0) == restore_fg_hwnd)
+                    if not fg_restore_ok:
+                        restored = bool(user32.SetForegroundWindow(wintypes.HWND(restore_fg_hwnd)))
+                        fg_restore_ok = restored and (int(user32.GetForegroundWindow() or 0) == restore_fg_hwnd)
+    if diag is not None:
+        diag.update({
+            "pushed": pushed,
+            "pushed_hwnds": pushed_hwnds,
+            "fg_restore_attempted": fg_restore_attempted,
+            "fg_restore_ok": fg_restore_ok,
+        })
+    return pushed
+
+
+def _is_status_session_active(st: dict[str, Any] | None) -> bool:
+    if not isinstance(st, dict):
+        return False
+    return (st.get("recording") is True) or (st.get("state") in ("starting", "recording", "draining"))
+
+
+def _is_status_audio_capturing(st: dict[str, Any] | None) -> bool:
+    if not isinstance(st, dict):
+        return False
+    if st.get("capture_audio_active") is True or st.get("capture_audio") is True:
+        return True
+    aud = st.get("audio")
+    if isinstance(aud, dict) and aud.get("active") is True:
+        return True
+    return False
+
+
+def _process_tree(root_pid: int) -> list[int]:
+    snap_rows = _iter_toolhelp_processes()
+    children: dict[int, list[int]] = {}
+    for pid, ppid, _exe in snap_rows:
+        children.setdefault(ppid, []).append(pid)
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+
+    def created(pid: int) -> int | None:
+        process = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if not process:
+            return None
+        times = [wintypes.FILETIME() for _ in range(4)]
+        try:
+            if k32.GetProcessTimes(wintypes.HANDLE(process), *(ctypes.byref(t) for t in times)):
+                return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+        finally:
+            k32.CloseHandle(wintypes.HANDLE(process))
+        return None
+
+    result = [root_pid]
+    births = {root_pid: created(root_pid)}
+    for parent in result:
+        for child in children.get(parent, ()):
+            birth = created(child)
+            # An orphan's numeric ParentProcessId may have been reassigned since it was born.
+            if child not in births and birth is not None and births[parent] is not None and birth >= births[parent]:
+                births[child] = birth
+                result.append(child)
+    return result
+
+
+def _ancestor_pids(pids: set[int]) -> set[int]:
+    if not pids:
+        return set()
+    parent_map = {pid: ppid for pid, ppid, _exe in _iter_toolhelp_processes()}
+    out: set[int] = set()
+    queue = list(pids)
+    seen = set(pids)
+    while queue:
+        cur = queue.pop(0)
+        pp = parent_map.get(cur)
+        if pp and pp > 4 and pp not in seen:
+            seen.add(pp)
+            out.add(pp)
+            queue.append(pp)
+    return out
+
+
+class _ComWasapiBackend:
+    """eRender-only CoreAudio ISimpleAudioVolume enumerator (never touches capture/microphone endpoints)."""
+
+    _CLSID_MMDEVICE_ENUMERATOR = "{BCDE0395-E52F-467C-8E3D-C4579291692E}"
+    _IID_IMMDEVICE_ENUMERATOR = "{A95664D2-9614-4F35-A746-DE8DB63617E6}"
+    _IID_IAUDIO_SESSION_MANAGER2 = "{77AA99A0-1BD6-484F-8BC7-2C654C9A9B6F}"
+    _IID_IAUDIO_SESSION_CONTROL2 = "{BFB7FF88-7239-4FC9-8FA2-07C950BE9C6D}"
+    _IID_ISIMPLE_AUDIO_VOLUME = "{87CE5498-68D6-44E5-9215-6DA47EF883D8}"
+    _E_RENDER = 0
+    _DEVICE_STATE_ACTIVE = 1
+    _CLSCTX_ALL = 23
+
+    @staticmethod
+    def _vtbl_fn(com_ptr: int, index: int, restype, *argtypes):
+        vtbl = ctypes.cast(ctypes.c_void_p.from_address(com_ptr).value, ctypes.POINTER(ctypes.c_void_p))
+        return ctypes.WINFUNCTYPE(restype, ctypes.c_void_p, *argtypes)(vtbl[index])
+
+    @classmethod
+    def _release(cls, com_ptr: int | None) -> None:
+        if com_ptr:
+            cls._vtbl_fn(com_ptr, 2, wintypes.ULONG)(com_ptr)
+
+    @staticmethod
+    def _read_cotask_wstr(ptr: int, ole32) -> str:
+        if not ptr:
+            return ""
+        try:
+            return ctypes.wstring_at(ptr)
+        finally:
+            ole32.CoTaskMemFree(ctypes.c_void_p(ptr))
+
+    def _visit_render_sessions(
+        self, target_pids: set[int], callback, *, include_cross_proc_ancestors: bool = False
+    ) -> None:
+        ole32 = ctypes.WinDLL("ole32", use_last_error=True)
+        ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
+        ole32.CoInitializeEx.restype = ctypes.c_long
+        ole32.CoUninitialize.argtypes = []
+        ole32.CoUninitialize.restype = None
+        ole32.CoCreateInstance.argtypes = [
+            ctypes.POINTER(_Guid), ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+        ]
+        ole32.CoCreateInstance.restype = ctypes.c_long
+        ole32.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+        ole32.CoTaskMemFree.restype = None
+
+        hr_init = ole32.CoInitializeEx(None, 0)  # COINIT_MULTITHREADED
+        need_uninit = hr_init in (0, 1)
+        if hr_init not in (0, 1, -2147417850):  # S_OK, S_FALSE, RPC_E_CHANGED_MODE
+            raise CaptureError(f"CoInitializeEx failed with HRESULT 0x{hr_init & 0xFFFFFFFF:08X}")
+
+        clsid_enum = _Guid.from_uuid_str(self._CLSID_MMDEVICE_ENUMERATOR)
+        iid_enum = _Guid.from_uuid_str(self._IID_IMMDEVICE_ENUMERATOR)
+        iid_mgr2 = _Guid.from_uuid_str(self._IID_IAUDIO_SESSION_MANAGER2)
+        iid_ctl2 = _Guid.from_uuid_str(self._IID_IAUDIO_SESSION_CONTROL2)
+        iid_vol = _Guid.from_uuid_str(self._IID_ISIMPLE_AUDIO_VOLUME)
+        anc_pids = _ancestor_pids(target_pids) if include_cross_proc_ancestors else set()
+        _AUDCLNT_S_NO_SINGLE_PROCESS = 0x0889000D
+
+        p_enum = ctypes.c_void_p()
+        p_coll = ctypes.c_void_p()
+        try:
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(clsid_enum), None, self._CLSCTX_ALL, ctypes.byref(iid_enum), ctypes.byref(p_enum)
+            )
+            if hr < 0 or not p_enum.value:
+                raise CaptureError(f"CoCreateInstance(MMDeviceEnumerator) failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+            # Strictly enumerate eRender (0) active output endpoints only.
+            enum_endpoints = self._vtbl_fn(
+                p_enum.value, 3, ctypes.c_long, wintypes.UINT, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p)
+            )
+            hr = enum_endpoints(p_enum.value, self._E_RENDER, self._DEVICE_STATE_ACTIVE, ctypes.byref(p_coll))
+            if hr < 0 or not p_coll.value:
+                raise CaptureError(f"EnumAudioEndpoints(eRender) failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+            dev_count = wintypes.UINT(0)
+            hr_cnt = self._vtbl_fn(p_coll.value, 3, ctypes.c_long, ctypes.POINTER(wintypes.UINT))(
+                p_coll.value, ctypes.byref(dev_count)
+            )
+            if hr_cnt < 0:
+                raise CaptureError(f"IMMDeviceCollection::GetCount failed: 0x{hr_cnt & 0xFFFFFFFF:08X}")
+            get_item = self._vtbl_fn(p_coll.value, 4, ctypes.c_long, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p))
+
+            for di in range(int(dev_count.value)):
+                p_dev = ctypes.c_void_p()
+                hr_dev = get_item(p_coll.value, di, ctypes.byref(p_dev))
+                if hr_dev < 0 or not p_dev.value:
+                    raise CaptureError(f"IMMDeviceCollection::Item({di}) failed: 0x{hr_dev & 0xFFFFFFFF:08X}")
+                p_mgr = ctypes.c_void_p()
+                p_ses_enum = ctypes.c_void_p()
+                try:
+                    dev_id_ptr = ctypes.c_void_p()
+                    self._vtbl_fn(p_dev.value, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                        p_dev.value, ctypes.byref(dev_id_ptr)
+                    )
+                    dev_id = self._read_cotask_wstr(dev_id_ptr.value or 0, ole32) or f"render:{di}"
+
+                    hr = self._vtbl_fn(
+                        p_dev.value, 3, ctypes.c_long,
+                        ctypes.POINTER(_Guid), wintypes.DWORD, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                    )(p_dev.value, ctypes.byref(iid_mgr2), self._CLSCTX_ALL, None, ctypes.byref(p_mgr))
+                    if hr < 0 or not p_mgr.value:
+                        raise CaptureError(f"IMMDevice::Activate(IAudioSessionManager2) failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+                    hr = self._vtbl_fn(p_mgr.value, 5, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                        p_mgr.value, ctypes.byref(p_ses_enum)
+                    )
+                    if hr < 0 or not p_ses_enum.value:
+                        raise CaptureError(f"IAudioSessionManager2::GetSessionEnumerator failed: 0x{hr & 0xFFFFFFFF:08X}")
+
+                    ses_count = ctypes.c_int(0)
+                    hr_sc = self._vtbl_fn(p_ses_enum.value, 3, ctypes.c_long, ctypes.POINTER(ctypes.c_int))(
+                        p_ses_enum.value, ctypes.byref(ses_count)
+                    )
+                    if hr_sc < 0:
+                        raise CaptureError(f"IAudioSessionEnumerator::GetCount failed: 0x{hr_sc & 0xFFFFFFFF:08X}")
+                    get_ses = self._vtbl_fn(
+                        p_ses_enum.value, 4, ctypes.c_long, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)
+                    )
+
+                    for si in range(int(ses_count.value)):
+                        p_ctl = ctypes.c_void_p()
+                        hr_gs = get_ses(p_ses_enum.value, si, ctypes.byref(p_ctl))
+                        if hr_gs < 0 or not p_ctl.value:
+                            raise CaptureError(f"IAudioSessionEnumerator::GetSession({si}) failed: 0x{hr_gs & 0xFFFFFFFF:08X}")
+                        p_ctl2 = ctypes.c_void_p()
+                        p_vol = ctypes.c_void_p()
+                        try:
+                            hr_qi = self._vtbl_fn(
+                                p_ctl.value, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                            )(p_ctl.value, ctypes.byref(iid_ctl2), ctypes.byref(p_ctl2))
+                            if hr_qi < 0 or not p_ctl2.value:
+                                raise CaptureError(f"QueryInterface(IAudioSessionControl2) failed: 0x{hr_qi & 0xFFFFFFFF:08X}")
+                            spid = wintypes.DWORD(0)
+                            hr_pid = self._vtbl_fn(p_ctl2.value, 14, ctypes.c_long, ctypes.POINTER(wintypes.DWORD))(
+                                p_ctl2.value, ctypes.byref(spid)
+                            )
+                            if hr_pid < 0:
+                                raise CaptureError(f"IAudioSessionControl2::GetProcessId failed: 0x{hr_pid & 0xFFFFFFFF:08X}")
+                            spid_val = int(spid.value)
+                            is_cross_proc = (hr_pid == _AUDCLNT_S_NO_SINGLE_PROCESS)
+                            in_target_tree = (spid_val in target_pids)
+                            creator_is_ancestor = (not in_target_tree) and is_cross_proc and (spid_val in anc_pids)
+                            matches = in_target_tree or (include_cross_proc_ancestors and creator_is_ancestor)
+                            if not matches:
+                                continue
+                            hr_vol = self._vtbl_fn(
+                                p_ctl.value, 0, ctypes.c_long, ctypes.POINTER(_Guid), ctypes.POINTER(ctypes.c_void_p)
+                            )(p_ctl.value, ctypes.byref(iid_vol), ctypes.byref(p_vol))
+                            if hr_vol < 0 or not p_vol.value:
+                                raise CaptureError(f"QueryInterface(ISimpleAudioVolume) failed: 0x{hr_vol & 0xFFFFFFFF:08X}")
+
+                            inst_ptr = ctypes.c_void_p()
+                            self._vtbl_fn(p_ctl2.value, 13, ctypes.c_long, ctypes.POINTER(ctypes.c_void_p))(
+                                p_ctl2.value, ctypes.byref(inst_ptr)
+                            )
+                            inst_id = self._read_cotask_wstr(inst_ptr.value or 0, ole32) or f"session:{si}"
+
+                            get_mute_fn = self._vtbl_fn(
+                                p_vol.value, 6, ctypes.c_long, ctypes.POINTER(wintypes.BOOL)
+                            )
+                            set_mute_fn = self._vtbl_fn(
+                                p_vol.value, 5, ctypes.c_long, wintypes.BOOL, ctypes.c_void_p
+                            )
+
+                            def _get_mute(_fn=get_mute_fn, _pv=p_vol.value) -> bool:
+                                val = wintypes.BOOL(0)
+                                hr_g = _fn(_pv, ctypes.byref(val))
+                                if hr_g < 0:
+                                    raise CaptureError(f"ISimpleAudioVolume::GetMute failed: 0x{hr_g & 0xFFFFFFFF:08X}")
+                                return bool(val.value)
+
+                            def _set_mute(m: bool, _fn=set_mute_fn, _pv=p_vol.value) -> None:
+                                hr_s = _fn(_pv, wintypes.BOOL(1 if m else 0), None)
+                                if hr_s < 0:
+                                    raise CaptureError(f"ISimpleAudioVolume::SetMute failed: 0x{hr_s & 0xFFFFFFFF:08X}")
+
+                            callback(dev_id, inst_id, spid_val, _get_mute, _set_mute, is_cross_proc, creator_is_ancestor)
+                        finally:
+                            self._release(p_vol.value)
+                            self._release(p_ctl2.value)
+                            self._release(p_ctl.value)
+                finally:
+                    self._release(p_ses_enum.value)
+                    self._release(p_mgr.value)
+                    self._release(p_dev.value)
+        finally:
+            self._release(p_coll.value)
+            self._release(p_enum.value)
+            if need_uninit:
+                ole32.CoUninitialize()
+
+    def iter_sessions(self, target_pids: set[int]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        self._visit_render_sessions(
+            target_pids,
+            lambda dev_id, inst_id, pid, g, _s, is_cross, anc_creator: out.append({
+                "device_id": dev_id,
+                "session_instance_id": inst_id,
+                "pid": pid,
+                "muted": bool(g()),
+                "cross_process": bool(is_cross),
+                "creator_is_ancestor": bool(anc_creator),
+            }),
+            include_cross_proc_ancestors=True,
+        )
+        return out
+
+    def apply_mute(self, target_pids: set[int], mute: bool, snapshot: dict[tuple[str, str, int], bool]) -> list[dict[str, Any]]:
+        changed: list[dict[str, Any]] = []
+
+        def _cb(dev_id: str, inst_id: str, pid: int, g, s, _is_cross: bool, _anc_creator: bool) -> None:
+            orig = bool(g())
+            key = (dev_id, inst_id, pid)
+            snapshot.setdefault(key, orig)
+            s(bool(mute))
+            changed.append({
+                "device_id": dev_id,
+                "session_instance_id": inst_id,
+                "pid": pid,
+                "orig_muted": snapshot[key],
+                "muted": bool(mute),
+            })
+
+        self._visit_render_sessions(target_pids, _cb, include_cross_proc_ancestors=False)
+        return changed
+
+    def restore_mute(self, target_pids: set[int], snapshot: dict[tuple[str, str, int], bool]) -> dict[str, Any]:
+        stats: dict[str, Any] = {"restored": 0, "preserved_muted": 0, "skipped_untracked": 0, "sessions": []}
+
+        def _cb(dev_id: str, inst_id: str, pid: int, _g, s, _is_cross: bool, _anc_creator: bool) -> None:
+            key = (dev_id, inst_id, pid)
+            if key not in snapshot:
+                stats["skipped_untracked"] += 1
+                return
+            orig = bool(snapshot[key])
+            s(orig)
+            if orig:
+                stats["preserved_muted"] += 1
+            else:
+                stats["restored"] += 1
+            stats["sessions"].append({
+                "device_id": dev_id,
+                "session_instance_id": inst_id,
+                "pid": pid,
+                "restored_muted": orig,
+            })
+
+        self._visit_render_sessions(target_pids, _cb, include_cross_proc_ancestors=False)
+        return stats
+
+
+_DEFAULT_WASAPI_BACKEND = _ComWasapiBackend()
+
+
+def query_process_audio_mute(root_pid: int, backend: Any = None, *, pids: set[int] | None = None) -> list[dict[str, Any]]:
+    be = backend or _DEFAULT_WASAPI_BACKEND
+    target_pids = set(pids) if pids is not None else set(_process_tree(root_pid))
+    return be.iter_sessions(target_pids)
+
+
+def set_process_audio_mute(
+    root_pid: int,
+    mute: bool,
+    snapshot: dict[tuple[str, str, int], bool] | None = None,
+    backend: Any = None,
+    *,
+    pids: set[int] | None = None,
+) -> tuple[dict[tuple[str, str, int], bool], list[dict[str, Any]]]:
+    be = backend or _DEFAULT_WASAPI_BACKEND
+    snap = snapshot if snapshot is not None else {}
+    target_pids = set(pids) if pids is not None else set(_process_tree(root_pid))
+    changed = be.apply_mute(target_pids, bool(mute), snap)
+    return snap, changed
+
+
+def restore_process_audio_mute(
+    snapshot: dict[tuple[str, str, int], bool],
+    root_pid: int | None = None,
+    backend: Any = None,
+    *,
+    pids: set[int] | None = None,
+) -> dict[str, Any]:
+    be = backend or _DEFAULT_WASAPI_BACKEND
+    snap_pids = {k[2] for k in snapshot}
+    if pids is not None:
+        target_pids = set(pids) | snap_pids
+    elif root_pid is not None:
+        target_pids = set(_process_tree(root_pid)) | snap_pids
+    else:
+        target_pids = snap_pids
+    return be.restore_mute(target_pids, snapshot)
+
+
+def _has_nosound_flag(arg_text: str) -> bool:
+    if not arg_text:
+        return False
+    try:
+        tokens = shlex.split(arg_text, posix=False)
+    except ValueError:
+        tokens = arg_text.split()
+    return any(tok.strip("\"'").lower() == "-nosound" for tok in tokens)
+
+
+def _validate_audio_delivery_options(
+    output_path: str,
+    audio_delivery: str,
+    audio_codec: str,
+    audio_wav_path: str = "",
+) -> None:
+    if output_path and audio_wav_path:
+        norm_vid = os.path.normcase(str(Path(output_path).resolve()))
+        norm_wav = os.path.normcase(str(Path(audio_wav_path).resolve()))
+        norm_sidecar = os.path.normcase(str(Path(str(Path(output_path).resolve()) + ".audio.json")))
+        if norm_vid == norm_wav or norm_wav == norm_sidecar:
+            raise CaptureError(
+                "audio_output_path_conflicts_with_video_output_path: --audio-wav must not match --output or its .audio.json sidecar."
+            )
+    delivery = (audio_delivery or "wav").strip().lower()
+    codec = (audio_codec or "").strip().lower()
+    if delivery not in ("wav", "mux", "both"):
+        raise CaptureError(f"Invalid --audio-delivery '{audio_delivery}': expected wav, mux, or both.")
+    if delivery == "wav":
+        return
+    if not codec:
+        raise CaptureError(
+            "audio_codec_required_for_mux_delivery: --audio-delivery mux/both requires explicit --audio-codec (no preset codec)."
+        )
+    if not all(ch.isalnum() or ch == "_" for ch in codec):
+        raise CaptureError(f"Invalid --audio-codec '{audio_codec}'.")
+    if codec == "copy":
+        raise CaptureError(
+            "unsupported_audio_codec_copy_requires_explicit_encode_codec: --audio-codec copy cannot be used with mux/both delivery."
+        )
+    ext = Path(output_path).suffix.lower() if output_path else ""
+    if codec.startswith("pcm_") and ext in (".mp4", ".m4v"):
+        raise CaptureError(
+            f"Container '{ext}' does not support raw PCM codec '{codec}'; use .mov/.mkv or explicit MP4 codec (alac/flac/aac)."
+        )
+
+
+def validate_audio_capture_preconditions(
+    *,
+    capture_audio: bool,
+    launch_args: str = "",
+    no_sound: bool = False,
+    mute_boot: bool = False,
+    mute_until_record: bool = False,
+    target_pid: int | None = None,
+    target_cmdline: str | None = None,
+    backend: Any = None,
+    pids: set[int] | None = None,
+    check_live_sessions: bool = True,
+    audio_mode: str = "realtime",
+    pacing: str = "realtime",
+    allow_session_mute: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed anti-fake-silence guardrails before enabling WASAPI audio capture."""
+    if not capture_audio:
+        return {"ok": True, "capture_audio": False}
+
+    mode_low = (audio_mode or "realtime").strip().lower()
+    pacing_low = (pacing or "realtime").strip().lower()
+    is_upstream_det = (mode_low == "deterministic") or (mode_low == "auto" and pacing_low != "realtime")
+    session_mute_permitted = bool(allow_session_mute and is_upstream_det)
+
+    if no_sound or _has_nosound_flag(launch_args) or (target_cmdline and _has_nosound_flag(target_cmdline)):
+        raise CaptureError(
+            "Audio capture conflict (anti-fake-silence): `-nosound` disables UE audio rendering and cannot be combined with audio capture."
+        )
+    if allow_session_mute and not is_upstream_det:
+        raise CaptureError(
+            "Audio capture conflict (anti-fake-silence): `--allow-session-mute` is forbidden for loopback/realtime/calibration audio capture."
+        )
+    if mute_boot and not mute_until_record and not session_mute_permitted:
+        raise CaptureError(
+            "Audio capture conflict (anti-fake-silence): `--mute-boot` keeps process WASAPI audio muted during recording; use `--mute-until-record` or deterministic upstream capture with `--allow-session-mute`."
+        )
+
+    sessions: list[dict[str, Any]] = []
+    unverified_cross_proc: list[dict[str, Any]] = []
+    muted_observed_count = 0
+    if check_live_sessions:
+        if not target_pid:
+            raise CaptureError(
+                "Audio capture conflict check failed: target PID could not be resolved; pass --pid or ensure pipe status reports pid."
+            )
+        if target_cmdline is None:
+            _, probed_cmd, cmd_ok = _query_process_cmdline_checked(target_pid)
+            if not cmd_ok:
+                raise CaptureError(
+                    f"Audio capture conflict check failed (anti-fake-silence): unable to query command line for PID {target_pid} to verify absence of `-nosound`."
+                )
+            target_cmdline = probed_cmd
+        if _has_nosound_flag(target_cmdline):
+            raise CaptureError(
+                f"Audio capture conflict (anti-fake-silence): PID {target_pid} was launched with `-nosound`."
+            )
+        sessions = query_process_audio_mute(target_pid, backend=backend, pids=pids)
+        unverified_cross_proc = [s for s in sessions if s.get("creator_is_ancestor")]
+        direct_muted = [s for s in sessions if s.get("muted") and not s.get("creator_is_ancestor")]
+        muted_observed_count = len(direct_muted)
+        if direct_muted and not session_mute_permitted:
+            muted_pids = sorted({int(s.get("pid", 0)) for s in direct_muted})
+            raise CaptureError(
+                f"Audio capture conflict (anti-fake-silence): process tree PIDs {muted_pids} already have muted WASAPI output session(s) (`GetMute() == True`)."
+            )
+        anc_muted = [s for s in unverified_cross_proc if s.get("muted")]
+        if anc_muted and not session_mute_permitted:
+            anc_pids_muted = sorted({int(s.get("pid", 0)) for s in anc_muted})
+            raise CaptureError(
+                f"Audio capture conflict check failed (unverified cross-process session): ancestor PIDs {anc_pids_muted} own muted cross-process WASAPI session(s) (`AUDCLNT_S_NO_SINGLE_PROCESS`); cannot verify whether target process tree joined this session."
+            )
+    return {
+        "ok": True,
+        "capture_audio": True,
+        "audio_backend_kind": "upstream_deterministic" if is_upstream_det else "process_loopback",
+        "session_mute_allowed_for_upstream": session_mute_permitted,
+        "muted_sessions_observed": muted_observed_count,
+        "sessions": sessions,
+        "unverified_cross_process_sessions": unverified_cross_proc,
+    }
+
+
+def _mute_state_file(pid: int) -> Path:
+    tmp_dir = Path(os.environ.get("TEMP") or os.environ.get("TMP") or ".")
+    return tmp_dir / f"uecap_mute_state_{pid}.json"
+
+
+def _save_mute_snapshot_file(pid: int, snapshot: dict[tuple[str, str, int], bool]) -> Path:
+    p = _mute_state_file(pid)
+    payload = [
+        {"device_id": k[0], "session_instance_id": k[1], "pid": int(k[2]), "orig_muted": bool(v)}
+        for k, v in snapshot.items()
+    ]
+    p.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return p
+
+
+def _load_mute_snapshot_file(pid: int) -> dict[tuple[str, str, int], bool]:
+    p = _mute_state_file(pid)
+    if not p.is_file():
+        return {}
+    raw = json.loads(p.read_text(encoding="utf-8"))
+    out: dict[tuple[str, str, int], bool] = {}
+    for item in raw:
+        key = (str(item["device_id"]), str(item["session_instance_id"]), int(item["pid"]))
+        out[key] = bool(item["orig_muted"])
+    return out
+
+
+def _extract_pid_from_pipe(pipe_name: str) -> int | None:
+    tail = pipe_name.rsplit("\\", 1)[-1]
+    if tail.startswith(_CAPTURE_PIPE_PREFIX):
+        suf = tail[len(_CAPTURE_PIPE_PREFIX):]
+        if suf.isdigit():
+            return int(suf)
+    return None
+
+
+def launch_ue_game(
+    exe_path: str,
+    launch_args: str,
+    mode: str,
+    wait_pipe_s: float = 45.0,
+    *,
+    steam_app_id: str | None = None,
+    no_sound: bool = False,
+    mute_boot: bool = False,
+    mute_until_record: bool = False,
+    mute_snapshot: dict[tuple[str, str, int], bool] | None = None,
+    audio_backend: Any = None,
+) -> tuple[str, int]:
+    """Parameterized game launch (`background` pushes windows to HWND_BOTTOM without focus steal, or `foreground`)."""
+    exe = Path(exe_path)
+    if not exe.is_file():
+        raise CaptureError(f"Executable not found: {exe_path}")
+    extra = shlex.split(launch_args, posix=False) if launch_args else []
+    if no_sound and not _has_nosound_flag(launch_args):
+        extra.append("-nosound")
+
+    env = os.environ.copy()
+    eff_app_id = (steam_app_id or "").strip() or _detect_steam_app_id_for_exe(exe)
+    if eff_app_id:
+        env["SteamAppId"] = eff_app_id
+        env["SteamGameId"] = eff_app_id
+        env["SteamOverlayGameId"] = eff_app_id
+
+    fg_before = _get_foreground_hwnd() if mode == "background" else 0
+    si = subprocess.STARTUPINFO()
+    if mode == "background":
+        si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+        si.wShowWindow = SW_SHOWNOACTIVATE
+    proc = subprocess.Popen(
+        [str(exe), *extra],
+        cwd=str(exe.parent),
+        env=env,
+        startupinfo=si,
+        creationflags=subprocess.CREATE_NO_WINDOW if mode == "background" else 0,
+    )
+
+    apply_boot_mute = bool(mute_boot or mute_until_record)
+    active_mute_snap = mute_snapshot if mute_snapshot is not None else ({} if apply_boot_mute else None)
+    seen_tree_pids: set[int] = {proc.pid}
+    last_mute_err: Exception | None = None
+    deadline = time.monotonic() + wait_pipe_s
+    try:
+        while time.monotonic() < deadline:
+            tree_pids = _process_tree(proc.pid)
+            seen_tree_pids.update(tree_pids)
+            if mode == "background":
+                _push_pid_windows_to_bottom(seen_tree_pids, fg_before)
+            if apply_boot_mute:
+                try:
+                    set_process_audio_mute(
+                        proc.pid, True, snapshot=active_mute_snap, backend=audio_backend, pids=seen_tree_pids
+                    )
+                    last_mute_err = None
+                except CaptureError as exc:
+                    last_mute_err = exc
+            for cpid in tree_pids:
+                p_name = rf"\\.\pipe\{_CAPTURE_PIPE_PREFIX}{cpid}"
+                if not _pipe_exists_fast(p_name):
+                    continue
+                try:
+                    st = pipe_rpc(p_name, {"op": "status"}, timeout_s=0.6)
+                except Exception:
+                    continue
+                if st.get("pid") == cpid and st.get("hooks_installed") and int(st.get("swapchain_width") or 0) >= 64:
+                    if apply_boot_mute and last_mute_err is not None:
+                        raise CaptureError(f"Boot audio mute failed: {last_mute_err}")
+                    if mode == "background":
+                        last_win_err = "Background launch window verification did not complete before timeout"
+                        while True:
+                            wc_res = pipe_rpc(
+                                p_name,
+                                {"op": "window_ctl", "mode": "unocclude_bottom", "force_if_foreground": True},
+                                timeout_s=2.0,
+                            )
+                            if not wc_res.get("ok"):
+                                raise CaptureError(
+                                    f"Background launch window_ctl(unocclude_bottom) failed: {wc_res}"
+                                )
+                            push_diag: dict[str, Any] = {}
+                            pushed_sync = _push_pid_windows_to_bottom(
+                                seen_tree_pids, fg_before, sync_zorder=True, diag=push_diag
+                            )
+                            wc_q = pipe_rpc(p_name, {"op": "window_ctl", "mode": "query"}, timeout_s=1.0)
+                            win_visible_ok = (wc_q.get("visible") is True) and not bool(wc_q.get("iconic"))
+                            target_hwnd = int(wc_q.get("hwnd") or wc_res.get("hwnd") or 0)
+                            pushed_hwnds = push_diag.get("pushed_hwnds")
+                            target_hwnd_pushed = (
+                                True
+                                if not isinstance(pushed_hwnds, (list, set, tuple)) or target_hwnd <= 0
+                                else (target_hwnd in pushed_hwnds)
+                            )
+                            zorder_confirmed = (pushed_sync > 0) and target_hwnd_pushed
+                            fg_still_target = bool(wc_q.get("foreground")) or bool(
+                                fg_before and _is_pid_foreground(seen_tree_pids)
+                            )
+                            fg_restore_failed = bool(push_diag.get("fg_restore_attempted")) and not bool(
+                                push_diag.get("fg_restore_ok")
+                            )
+                            if (
+                                wc_q.get("ok")
+                                and win_visible_ok
+                                and zorder_confirmed
+                                and not fg_still_target
+                                and not fg_restore_failed
+                            ):
+                                return p_name, cpid
+                            last_win_err = (
+                                "Background launch failed window verification "
+                                f"(visible={win_visible_ok}, pushed_sync={pushed_sync}, wc_res={wc_res}, wc_q={wc_q}, push_diag={push_diag})"
+                            )
+                            if time.monotonic() >= deadline:
+                                raise CaptureError(last_win_err)
+                            time.sleep(0.1)
+                            tree_pids = _process_tree(proc.pid)
+                            seen_tree_pids.update(tree_pids)
+                    return p_name, cpid
+            time.sleep(0.15)
+        raise CaptureError(f"Launched {exe_path} (PID {proc.pid}) but UECapture pipe did not report an active SwapChain within {wait_pipe_s}s.")
+    except Exception as exc:
+        if apply_boot_mute and active_mute_snap:
+            try:
+                restore_process_audio_mute(
+                    active_mute_snap, root_pid=proc.pid, backend=audio_backend, pids=seen_tree_pids
+                )
+                active_mute_snap.clear()
+            except CaptureError as rest_exc:
+                snap_path = _save_mute_snapshot_file(proc.pid, active_mute_snap)
+                raise CaptureError(
+                    f"{exc}; ALSO failed to restore boot audio mute (snapshot preserved at {snap_path}): {rest_exc}"
+                ) from exc
+        raise
+
+
+def _default_rpc_timeout_s(payload: dict[str, Any]) -> float:
+    op_name = payload.get("op")
+    if op_name == "start":
+        # Cold 4K D3D12 NVENC Zero-Copy + shader PSO init + first ffmpeg.exe spawn under heavy GPU/CPU load
+        # can exceed 15s (live defect D-04); keep >= 60s default and >= 45s headroom above engine_ack_timeout_ms.
+        ack_ms = float(payload.get("engine_ack_timeout_ms", 5000) or 5000)
+        aud_ms = float(payload.get("audio_step_progress_timeout_ms", 0) or 0)
+        return max(DEFAULT_START_RPC_TIMEOUT_S, (ack_ms + aud_ms) / 1000.0 + 45.0)
+    if op_name == "audio_start":
+        return DEFAULT_AUDIO_START_RPC_TIMEOUT_S
+    if op_name == "stop":
+        # Native `stop` waits up to `timeout_ms` (default 30s) + up to 15s post-mux grace (`45s` total);
+        # keep >= 10s RPC margin (`55s` default) so host never disconnects during valid post-mux grace!
+        req_ms = float(payload.get("timeout_ms", 30000))
+        return max(55.0, req_ms / 1000.0 + 25.0)
+    if op_name == "wait":
+        req_ms = float(payload.get("timeout_ms", 30000))
+        return max(35.0, req_ms / 1000.0 + 5.0)
+    return 15.0
+
+
+def _default_start_reconcile_timeout_s(payload: dict[str, Any]) -> float:
+    """Post-write reconciliation budget: always covers full cold-start window regardless of short `--start-timeout`."""
+    return max(45.0, _default_rpc_timeout_s(payload))
+
+
+def pipe_rpc(pipe_name: str, payload: dict[str, Any], timeout_s: float | None = None) -> dict[str, Any]:
+    """Send a JSON RPC message over Win32 Named Pipe using pure ctypes (zero pip dependencies)."""
+    if timeout_s is None:
+        timeout_s = _default_rpc_timeout_s(payload)
+    write_attempted = False
+
+    def _raise_rpc_error(message: str) -> None:
+        exc = CaptureError(message)
+        setattr(exc, "rpc_sent", write_attempted)
+        raise exc
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    k32.CreateFileW.restype = wintypes.HANDLE
+    k32.WaitNamedPipeW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD]
+    k32.WaitNamedPipeW.restype = wintypes.BOOL
+
+    class Overlapped(ctypes.Structure):
+        _fields_ = [("internal", ctypes.c_size_t), ("internal_high", ctypes.c_size_t),
+                    ("offset", wintypes.DWORD), ("offset_high", wintypes.DWORD), ("event", wintypes.HANDLE)]
+
+    deadline = time.monotonic() + timeout_s
+
+    def remaining_ms() -> int:
+        return max(0, math.ceil((deadline - time.monotonic()) * 1000))
+
+    while remaining_ms():
+        raw_handle = k32.CreateFileW(pipe_name, GENERIC_READ | GENERIC_WRITE, 0, None, OPEN_EXISTING, 0x40000000, None)
+        if raw_handle not in (INVALID_HANDLE_VALUE, None):
+            break
+        if ctypes.get_last_error() == ERROR_PIPE_BUSY:
+            k32.WaitNamedPipeW(pipe_name, max(1, min(remaining_ms(), 100)))
+        else:
+            time.sleep(min(0.04, remaining_ms() / 1000))
+    else:
+        _raise_rpc_error(f"Connection deadline expired for {pipe_name}")
+
+    handle = wintypes.HANDLE(raw_handle)
+    k32.CreateEventW.restype = wintypes.HANDLE
+    event = wintypes.HANDLE(k32.CreateEventW(None, True, False, None))
+    chunks: list[bytes] = []
+    try:
+        if not event:
+            raise ctypes.WinError(ctypes.get_last_error())
+        mode = wintypes.DWORD(PIPE_READMODE_MESSAGE)
+        if not k32.SetNamedPipeHandleState(handle, ctypes.byref(mode), None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        def transfer(operation, buffer, length, *, is_write: bool = False):
+            nonlocal write_attempted
+            io = Overlapped(event=event)
+            n = wintypes.DWORD()
+            k32.ResetEvent(event)
+            if not remaining_ms():
+                _raise_rpc_error(f"RPC deadline expired for {pipe_name}")
+            if is_write:
+                write_attempted = True
+            ok = operation(handle, buffer, length, ctypes.byref(n), ctypes.byref(io))
+            err = 0 if ok else ctypes.get_last_error()
+            if err == 997:  # ERROR_IO_PENDING
+                if k32.WaitForSingleObject(event, remaining_ms()) != 0:
+                    k32.CancelIoEx(handle, ctypes.byref(io))
+                    k32.GetOverlappedResult(handle, ctypes.byref(io), ctypes.byref(n), True)
+                    _raise_rpc_error(f"RPC deadline expired for {pipe_name}")
+                ok = k32.GetOverlappedResult(handle, ctypes.byref(io), ctypes.byref(n), False)
+                err = 0 if ok else ctypes.get_last_error()
+            if err not in (0, ERROR_MORE_DATA):
+                _raise_rpc_error(f"Pipe I/O failed with WinError {err}")
+            return n.value, err
+
+        request = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        count, _ = transfer(k32.WriteFile, request, len(request), is_write=True)
+        if count != len(request):
+            _raise_rpc_error("Incomplete capture pipe request")
+        buffer = ctypes.create_string_buffer(65536)
+        while True:
+            count, err = transfer(k32.ReadFile, buffer, len(buffer))
+            chunks.append(buffer.raw[:count])
+            if err != ERROR_MORE_DATA:
+                break
+    finally:
+        if event:
+            k32.CloseHandle(event)
+        k32.CloseHandle(handle)
+
+    raw_resp = b"".join(chunks).decode("utf-8", errors="replace").strip()
+    if not raw_resp:
+        _raise_rpc_error("Empty response from UECapture Named Pipe")
+    try:
+        return json.loads(raw_resp)
+    except json.JSONDecodeError as exc:
+        err = CaptureError(f"Invalid JSON response from UECapture Named Pipe: {exc}")
+        setattr(err, "rpc_sent", True)
+        raise err from exc
+
+
+def _is_pid_alive(pid: int | None) -> bool:
+    if pid is None or pid <= 0:
+        return True
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    h = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not h:
+        return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED => process still exists
+    try:
+        code = wintypes.DWORD(0)
+        if k32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return code.value == 259  # STILL_ACTIVE
+        return True
+    finally:
+        k32.CloseHandle(h)
+
+
+def _stop_owned_session_best_effort(
+    pipe_name: str,
+    request_id: str,
+    session_id: int | None = None,
+    *,
+    stop_timeout_ms: int = 30000,
+) -> dict[str, Any]:
+    if not pipe_name or not request_id:
+        return {"attempted": False, "stopped": False, "owner_mismatch": False}
+    stop_req: dict[str, Any] = {
+        "op": "stop",
+        "timeout_ms": max(100, int(stop_timeout_ms)),
+        "expected_request_id": request_id,
+    }
+    if isinstance(session_id, int) and session_id > 0:
+        stop_req["expected_session_id"] = session_id
+    try:
+        st = pipe_rpc(pipe_name, stop_req, timeout_s=max(55.0, float(stop_timeout_ms) / 1000.0 + 25.0))
+    except CaptureError as exc:
+        return {"attempted": True, "stopped": False, "owner_mismatch": False, "error": str(exc)}
+    owner_mismatch = bool(isinstance(st, dict) and st.get("owner_mismatch"))
+    stopped = bool(isinstance(st, dict) and not owner_mismatch and not _is_status_session_active(st))
+    return {
+        "attempted": True,
+        "stopped": stopped,
+        "owner_mismatch": owner_mismatch,
+        "status": st if isinstance(st, dict) else {},
+    }
+
+
+def reconcile_timed_out_start(
+    pipe_name: str,
+    request_id: str,
+    *,
+    target_pid: int | None = None,
+    reconcile_timeout_s: float = DEFAULT_START_RPC_TIMEOUT_S,
+    stop_timeout_ms: int = 30000,
+) -> dict[str, Any]:
+    """Reconcile an uncertain `start` RPC failure by polling `status` and stopping ONLY our own orphan session."""
+    if not pipe_name or not request_id:
+        return {
+            "reconciled": False,
+            "owned": False,
+            "foreign_active": False,
+            "stopped_orphan": False,
+            "reason": "missing_pipe_or_request_id",
+        }
+    deadline = time.monotonic() + max(0.5, float(reconcile_timeout_s))
+    st: dict[str, Any] | None = None
+    last_err = ""
+    while True:
+        rem = deadline - time.monotonic()
+        probe_timeout = min(2.0, max(0.1, rem))
+        try:
+            cand = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=probe_timeout)
+            if isinstance(cand, dict):
+                st = cand
+                break
+        except CaptureError as exc:
+            last_err = str(exc)
+            if target_pid is not None and not _is_pid_alive(target_pid):
+                return {
+                    "reconciled": False,
+                    "owned": False,
+                    "foreign_active": False,
+                    "stopped_orphan": False,
+                    "reason": "target_process_exited",
+                    "error": last_err,
+                }
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        time.sleep(min(0.05, rem))
+
+    if st is None:
+        return {
+            "reconciled": False,
+            "owned": False,
+            "foreign_active": False,
+            "stopped_orphan": False,
+            "reason": "status_unreachable",
+            "error": last_err,
+        }
+
+    st_req_id = str(st.get("request_id") or st.get("client_request_id") or "")
+    st_sid = st.get("session_id") if isinstance(st.get("session_id"), int) else None
+    if st_req_id != request_id:
+        return {
+            "reconciled": True,
+            "owned": False,
+            "foreign_active": _is_status_session_active(st),
+            "capture_audio_active": (
+                st.get("capture_audio_active")
+                if isinstance(st.get("capture_audio_active"), bool)
+                else None
+            ),
+            "stopped_orphan": False,
+            "session_id": st_sid,
+            "active_request_id": st_req_id,
+            "status": st,
+        }
+
+    if _is_status_session_active(st):
+        stop_info = _stop_owned_session_best_effort(
+            pipe_name,
+            request_id,
+            st_sid,
+            stop_timeout_ms=stop_timeout_ms,
+        )
+        stop_st = stop_info.get("status") if isinstance(stop_info.get("status"), dict) else {}
+        if stop_info.get("owner_mismatch"):
+            return {
+                "reconciled": True,
+                "owned": True,
+                "foreign_active": _is_status_session_active(stop_st),
+                "capture_audio_active": (
+                    stop_st.get("capture_audio_active")
+                    if isinstance(stop_st.get("capture_audio_active"), bool)
+                    else None
+                ),
+                "stopped_orphan": False,
+                "owner_mismatch": True,
+                "already_terminated": True,
+                "session_id": st_sid,
+                "status": stop_st or st,
+            }
+        return {
+            "reconciled": True,
+            "owned": True,
+            "foreign_active": False,
+            "stopped_orphan": bool(stop_info.get("stopped")),
+            "owner_mismatch": False,
+            "session_id": st_sid,
+            "status": stop_st or st,
+            "stop_error": stop_info.get("error", ""),
+        }
+
+    return {
+        "reconciled": True,
+        "owned": True,
+        "foreign_active": False,
+        "stopped_orphan": False,
+        "already_terminated": True,
+        "session_id": st_sid,
+        "status": st,
+    }
+
+
+def resolve_pipe(pid: int | None = None, pipe: str | None = None) -> tuple[str, dict[str, Any] | None]:
+    if pipe:
+        if pid is not None:
+            pipe_pid = _extract_pid_from_pipe(pipe)
+            if pipe_pid is not None and pipe_pid != pid:
+                raise CaptureError(f"--pid {pid} conflicts with --pipe target PID {pipe_pid} ({pipe})")
+        return pipe, None
+    if pid:
+        return rf"\\.\pipe\ue4ss_capture_{pid}", None
+    procs = discover_ue_game_processes()
+    if not procs:
+        raise CaptureError("No running Unreal Engine Win64 game found. Pass --pid or --pipe if running a custom exe.")
+
+    live = [p for p in procs if p.get("pipe_alive") and p.get("swapchain_active")]
+    if not live:
+        live = [p for p in procs if p.get("pipe_alive")]
+    if len(live) > 1:
+        summary = ", ".join(f"{p['project']} (PID {p['pid']})" for p in live)
+        raise CaptureError(f"Multiple UE capture targets active ({summary}). Pass explicit --pid <PID>.")
+    if len(live) == 1:
+        return live[0]["pipe"], live[0]
+    if len(procs) > 1:
+        summary = ", ".join(f"{p['project']} (PID {p['pid']})" for p in procs)
+        raise CaptureError(f"Multiple UE processes running ({summary}) and none have UECapture loaded yet. Pass --pid <PID>.")
+    return procs[0]["pipe"], procs[0]
+
+
+def _read_registry_64bit_vram() -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    cls_key = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls_key) as root:
+            idx = 0
+            while True:
+                try:
+                    sub_name = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if not sub_name[:4].isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root, sub_name) as sk:
+                        desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                        drv, _ = winreg.QueryValueEx(sk, "DriverVersion")
+                        provider = ""
+                        try:
+                            provider, _ = winreg.QueryValueEx(sk, "ProviderName")
+                        except OSError:
+                            pass
+                        qw_bytes = 0
+                        try:
+                            val, _ = winreg.QueryValueEx(sk, "HardwareInformation.qwMemorySize")
+                            if isinstance(val, int):
+                                qw_bytes = val
+                            elif isinstance(val, (bytes, bytearray)) and len(val) >= 8:
+                                qw_bytes = int.from_bytes(val[:8], "little")
+                        except OSError:
+                            pass
+                        if qw_bytes > 0:
+                            out.append({
+                                "vendor": provider or "DisplayAdapter",
+                                "name": str(desc),
+                                "driver": str(drv),
+                                "vram_total_mib": round(qw_bytes / (1024 * 1024), 1),
+                            })
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return out
+
+
+def query_gpu_vram_status() -> list[dict[str, Any]]:
+    gpus: list[dict[str, Any]] = []
+    nvsmi = shutil.which("nvidia-smi")
+    if nvsmi:
+        try:
+            out = subprocess.check_output(
+                [nvsmi, "--query-gpu=name,driver_version,memory.total,memory.used,memory.free,utilization.gpu",
+                 "--format=csv,noheader,nounits"],
+                text=True, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            for line in out.strip().splitlines():
+                cols = [c.strip() for c in line.split(",")]
+                if len(cols) >= 6:
+                    gpus.append({
+                        "vendor": "NVIDIA",
+                        "name": cols[0],
+                        "driver": cols[1],
+                        "vram_total_mib": float(cols[2]),
+                        "vram_used_mib": float(cols[3]),
+                        "vram_free_mib": float(cols[4]),
+                        "gpu_util_pct": float(cols[5]),
+                    })
+        except Exception:
+            pass
+
+    for reg_gpu in _read_registry_64bit_vram():
+        if not any(reg_gpu["name"].lower() in g["name"].lower() or g["name"].lower() in reg_gpu["name"].lower() for g in gpus):
+            gpus.append(reg_gpu)
+    return gpus
+
+
+def audit_local_engine_ini(project_name: str | None) -> list[dict[str, str]]:
+    warnings: list[dict[str, str]] = []
+    if not project_name:
+        return warnings
+    local_app = Path(os.environ.get("LOCALAPPDATA", ""))
+    saved_cfg = local_app / project_name / "Saved" / "Config"
+    if not saved_cfg.is_dir():
+        return warnings
+
+    watch_rules = {
+        "r.streaming.fullyloadusedtextures": ("VRAM_OOM_RISK", "Locks all off-screen Mip0 textures in VRAM; set to 0!"),
+        "r.materialqualitylevel": ("VISUAL_DOWNGRADE_RISK", "Mod overrides material shader tier (0=Low strips weapon/cloth shaders; Epic=3)."),
+        "r.skeletalmeshlodbias": ("VISUAL_DOWNGRADE_RISK", "Positive LOD bias forces low-poly character meshes in closeups (set to 0)."),
+        "r.lumen.tracemeshsdfs.allow": ("GI_ACCURACY_NOTE", "0 disables per-mesh SDF tracing (faster, softer contact bounce; Epic=1)."),
+        "r.lumen.reflections.downsamplefactor": ("VRAM_AND_PERF_NOTE", "1 = full-res reflection buffer (2x+ VRAM spike at 4K; Epic default=2)."),
+        "r.lumenscene.surfacecache.atlassize": ("VRAM_OOM_RISK", "Values >2048 allocate huge surface cache atlases and trigger PCIe paging at 4K."),
+    }
+
+    for ini_path in saved_cfg.rglob("Engine.ini"):
+        try:
+            lines = ini_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for ln in lines:
+            s = ln.strip()
+            if not s or s.startswith(";") or s.startswith("#") or "=" not in s:
+                continue
+            k, _, v = s.partition("=")
+            kl = k.strip().lower()
+            if kl in watch_rules:
+                tag, msg = watch_rules[kl]
+                warnings.append({
+                    "file": str(ini_path),
+                    "cvar": k.strip(),
+                    "value": v.strip(),
+                    "severity": tag,
+                    "advice": msg,
+                })
+    return warnings
+
+
+def probe_video_file(video_path: str) -> dict[str, Any]:
+    ffprobe = _find_ffmpeg_tool("ffprobe.exe")
+    ffmpeg = _find_ffmpeg_tool("ffmpeg.exe")
+    vp = Path(video_path)
+    if not ffprobe or not vp.is_file():
+        return {"exists": vp.is_file()}
+    try:
+        pkt_raw = subprocess.check_output(
+            [
+                ffprobe, "-v", "error", "-select_streams", "v:0",
+                "-show_packets",
+                "-show_entries",
+                "stream=codec_name,profile,pix_fmt,color_space,color_transfer,color_primaries,width,height,r_frame_rate,avg_frame_rate,nb_frames,duration,time_base:packet=pts,flags:format=size,bit_rate",
+                "-of", "json", video_path,
+            ],
+            text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        info = json.loads(pkt_raw)
+        packets = info.pop("packets", None) or []
+        streams = info.get("streams") or []
+        if not streams:
+            return info
+        st0 = streams[0]
+        pkt_count = len(packets)
+        st0["nb_read_packets"] = str(pkt_count)
+        if 0 < pkt_count <= 90:
+            dec_raw = subprocess.check_output(
+                [
+                    ffprobe, "-v", "error", "-select_streams", "v:0",
+                    "-count_frames",
+                    "-show_entries",
+                    "stream=codec_name,profile,pix_fmt,color_space,color_transfer,color_primaries,width,height,r_frame_rate,avg_frame_rate,nb_read_frames,duration:format=size,bit_rate",
+                    "-of", "json", video_path,
+                ],
+                text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            return json.loads(dec_raw)
+        if pkt_count > 90:
+            hdr_nb = st0.get("nb_frames")
+            if hdr_nb not in (None, "", "N/A") and int(hdr_nb) != pkt_count:
+                st0["header_packet_mismatch"] = True
+                return info
+            if not ffmpeg or not st0.get("time_base"):
+                return info
+            tb = Fraction(st0["time_base"])
+
+            def _parse_framemd5(proc: subprocess.CompletedProcess[str], allow_mid_seek_mmco: bool) -> tuple[bool, list[int], Fraction, bool]:
+                if proc.returncode != 0:
+                    return False, [], tb, False
+                saw_mmco = False
+                prev_mmco = False
+                for err_ln in proc.stderr.splitlines():
+                    s = err_ln.strip()
+                    if not s:
+                        continue
+                    if allow_mid_seek_mmco and (
+                        "mmco: unref short failure" in s or (prev_mmco and "Last message repeated" in s)
+                    ):
+                        saw_mmco = True
+                        prev_mmco = True
+                        continue
+                    return False, [], tb, False
+                out_tb = tb
+                pts_list: list[int] = []
+                for ln in proc.stdout.splitlines():
+                    ln = ln.strip()
+                    if not ln:
+                        continue
+                    if ln.startswith("#"):
+                        if ln.startswith("#tb 0:"):
+                            out_tb = Fraction(ln.split(":", 1)[1].strip())
+                        continue
+                    if not ln.startswith("0,"):
+                        return False, [], out_tb, saw_mmco
+                    cols = ln.split(",")
+                    if len(cols) < 4:
+                        return False, [], out_tb, saw_mmco
+                    pts_list.append(int(cols[2].strip()))
+                return True, pts_list, out_tb, saw_mmco
+
+            kf_indices = [idx for idx, p in enumerate(packets) if "K" in str(p.get("flags") or "")]
+            last_kf_idx = kf_indices[-1] if kf_indices else 0
+
+            if last_kf_idx > 0:
+                head_proc = subprocess.run(
+                    [
+                        ffmpeg, "-v", "error", "-xerror", "-threads", "0", "-i", video_path,
+                        "-map", "0:v:0", "-fps_mode", "passthrough", "-frames:v", "2", "-f", "framemd5", "-",
+                    ],
+                    capture_output=True, text=True, timeout=30, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                head_ok, head_pts, _, _ = _parse_framemd5(head_proc, False)
+                if not head_ok or len(head_pts) < 2:
+                    st0["boundary_decode_empty"] = True
+                    return info
+
+            candidate_kfs: list[int] = [last_kf_idx]
+            if last_kf_idx > 0:
+                prev_kf = kf_indices[-2] if len(kf_indices) >= 2 else 0
+                if prev_kf != last_kf_idx:
+                    candidate_kfs.append(prev_kf)
+                if prev_kf > 0:
+                    prev2_kf = kf_indices[-3] if len(kf_indices) >= 3 else 0
+                    if prev2_kf != prev_kf:
+                        candidate_kfs.append(prev2_kf)
+                if candidate_kfs[-1] != 0:
+                    candidate_kfs.append(0)
+
+            all_pts_vals = [int(p["pts"]) for p in packets if p.get("pts") not in (None, "N/A")]
+            verified_tail = False
+            for attempt_idx, start_kf_idx in enumerate(candidate_kfs):
+                seek_pkts = packets[start_kf_idx:]
+                seek_pts_vals = [int(p["pts"]) for p in seek_pkts if p.get("pts") not in (None, "N/A")]
+                if start_kf_idx > 0 and seek_pts_vals:
+                    seek_pts = min(seek_pts_vals)
+                    seek_sec = max(0.0, float(Fraction(seek_pts, 1) * tb - tb / 4))
+                    tail_cmd = [
+                        ffmpeg, "-v", "error", "-xerror", "-threads", "0", "-noaccurate_seek", "-ss", f"{seek_sec:.6f}",
+                        "-copyts", "-i", video_path, "-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base", "demux", "-f", "framemd5", "-",
+                    ]
+                else:
+                    tail_cmd = [
+                        ffmpeg, "-v", "error", "-xerror", "-threads", "0",
+                        "-copyts", "-i", video_path, "-map", "0:v:0", "-fps_mode", "passthrough", "-enc_time_base", "demux", "-f", "framemd5", "-",
+                    ]
+
+                tail_proc = subprocess.run(
+                    tail_cmd, capture_output=True, text=True, timeout=60, creationflags=subprocess.CREATE_NO_WINDOW,
+                )
+                tail_ok, tail_pts, tail_tb, saw_mmco = _parse_framemd5(tail_proc, start_kf_idx > 0)
+                if not tail_ok:
+                    st0["boundary_decode_empty"] = True
+                    return info
+                if attempt_idx == 0 and start_kf_idx > 0 and saw_mmco and len(candidate_kfs) > 1:
+                    continue
+
+                req_start = 0 if start_kf_idx == 0 else last_kf_idx
+                if len(tail_pts) < (pkt_count - req_start):
+                    if attempt_idx + 1 < len(candidate_kfs):
+                        continue
+                    st0["boundary_decode_empty"] = True
+                    return info
+
+                pts_matched = True
+                if all_pts_vals:
+                    if Fraction(max(tail_pts), 1) * tail_tb != Fraction(max(all_pts_vals), 1) * tb:
+                        pts_matched = False
+                    else:
+                        dec_scaled = sorted(Fraction(v, 1) * tail_tb for v in tail_pts)
+                        req_scaled = sorted(
+                            Fraction(int(p["pts"]), 1) * tb
+                            for p in packets[req_start:]
+                            if p.get("pts") not in (None, "N/A")
+                        )
+                        di = 0
+                        for rv in req_scaled:
+                            while di < len(dec_scaled) and dec_scaled[di] < rv:
+                                di += 1
+                            if di >= len(dec_scaled) or dec_scaled[di] != rv:
+                                pts_matched = False
+                                break
+                            di += 1
+                if pts_matched:
+                    verified_tail = True
+                    break
+                if attempt_idx + 1 >= len(candidate_kfs):
+                    st0["tail_pts_mismatch"] = True
+                    return info
+
+            if not verified_tail:
+                st0["boundary_decode_empty"] = True
+                return info
+            st0["nb_read_frames"] = str(pkt_count)
+            st0["frame_count_mode"] = "packets_plus_final_gop_decode"
+        return info
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return {"exists": vp.is_file(), "probe_error": str(exc)}
+
+
+def _video_timeline(ffprobe: str, path: Path) -> tuple[list[Fraction], Fraction, Fraction]:
+    probe = json.loads(subprocess.check_output([
+        ffprobe, "-v", "error", "-select_streams", "v:0", "-show_packets",
+        "-show_entries", "stream=time_base,duration_ts,start_pts:packet=pts,duration",
+        "-of", "json", str(path)], timeout=60, creationflags=subprocess.CREATE_NO_WINDOW))
+    stream = probe["streams"][0]
+    tick = Fraction(stream["time_base"])
+    packets = sorted(
+        ((int(pkt["pts"]), int(pkt.get("duration") or 0)) for pkt in probe.get("packets", []) if pkt.get("pts") is not None),
+        key=lambda item: item[0],
+    )
+    times = [pts * tick for pts, _ in packets]
+    if not times or any(a >= b for a, b in zip(times, times[1:])):
+        raise CaptureError("Missing or nonmonotonic demuxed video timestamps")
+    duration = int(stream.get("duration_ts", 0)) * tick
+    if not duration:
+        duration = times[-1] - times[0] + packets[-1][1] * tick
+    return times, duration, tick
+
+
+def mux_qpc_aligned_audio(
+    video_path: str,
+    audio_info: dict[str, Any],
+    first_video_qpc_us: int,
+    *,
+    audio_codec: str = "aac",
+    audio_bitrate: str = "256k",
+) -> bool:
+    """Align audio samples to the first delivered video frame and verify coverage + remux before replacing it."""
+    ffmpeg, ffprobe = _find_ffmpeg_tool("ffmpeg.exe"), _find_ffmpeg_tool("ffprobe.exe")
+    wav_path = audio_info.get("output_path")
+    if not ffmpeg or not ffprobe or not wav_path or not Path(wav_path).is_file() or not audio_info.get("frames_written"):
+        return False
+    if audio_info.get("ok") is False or audio_info.get("active"):
+        return False
+    codec = (audio_codec or "").strip().lower()
+    if not codec or codec == "copy":
+        return False
+    vp = Path(video_path)
+    tmp = vp.with_name(f"{vp.stem}.{uuid.uuid4().hex}.avmux{vp.suffix}")
+    try:
+        times, duration, tick = _video_timeline(ffprobe, vp)
+        aud_probe = json.loads(subprocess.check_output([
+            ffprobe, "-v", "error", "-select_streams", "a:0",
+            "-show_entries", "stream=sample_rate,duration_ts,time_base", "-of", "json", wav_path,
+        ], timeout=15, creationflags=subprocess.CREATE_NO_WINDOW))
+        aud_streams = aud_probe.get("streams") or []
+        if not aud_streams:
+            return False
+        a_st = aud_streams[0]
+        sample_rate = int(a_st["sample_rate"])
+        if sample_rate <= 0:
+            return False
+        wav_samples = 0
+        if a_st.get("duration_ts") is not None and a_st.get("time_base"):
+            wav_samples = round(Fraction(int(a_st["duration_ts"])) * Fraction(a_st["time_base"]) * sample_rate)
+        reported_samples = int(audio_info.get("frames_written") or 0)
+        effective_samples = min(reported_samples, wav_samples) if wav_samples > 0 else reported_samples
+        if effective_samples <= 0:
+            return False
+
+        delta = int(audio_info.get("start_qpc_us") or 0) - first_video_qpc_us
+        samples = round(Fraction(delta * sample_rate, 1_000_000)) if first_video_qpc_us and audio_info.get("start_qpc_us") else 0
+        target_end_samples = round(duration * sample_rate)
+        last_frame_samples = round((times[-1] - times[0]) * sample_rate)
+        aligned_end_samples = samples + effective_samples
+        # Refuse to silently mask missing head or truncated tail audio with `adelay` / `apad`!
+        max_head_delay_samples = round(Fraction(1, 2) * sample_rate)
+        max_tail_pad_samples = max(
+            round(Fraction(1, 2) * sample_rate),
+            (target_end_samples - last_frame_samples) + round(Fraction(1, 10) * sample_rate),
+        )
+        if samples > max_head_delay_samples:
+            return False
+        if aligned_end_samples <= max(0, samples) or (aligned_end_samples + max_tail_pad_samples < target_end_samples):
+            return False
+
+        filters = [f"atrim=start_sample={-samples}", "asetpts=PTS-STARTPTS"] if samples < 0 else [f"adelay={samples}S:all=1"]
+        filters += ["apad", f"atrim=end_sample={target_end_samples}",
+                    f"asetpts=PTS-STARTPTS+({times[0].numerator}/{times[0].denominator})/TB"]
+        mux_cmd = [
+            ffmpeg, "-y", "-v", "error", "-copyts", "-i", str(vp), "-i", wav_path,
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy",
+        ]
+        if vp.suffix.lower() in (".mp4", ".mov", ".m4v"):
+            mux_cmd += ["-video_track_timescale", str(tick.denominator), "-movie_timescale", "1000000"]
+        mux_cmd += ["-af", ",".join(filters), "-c:a", codec]
+        if codec in ("aac", "opus", "mp3") and audio_bitrate:
+            mux_cmd += ["-b:a", audio_bitrate]
+        mux_cmd += ["-avoid_negative_ts", "disabled", str(tmp)]
+        subprocess.run(mux_cmd, check=True, timeout=300, creationflags=subprocess.CREATE_NO_WINDOW)
+        after, after_duration, _ = _video_timeline(ffprobe, tmp)
+        audio = subprocess.check_output([ffprobe, "-v", "error", "-select_streams", "a:0", "-count_packets",
+            "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(tmp)], timeout=30, creationflags=subprocess.CREATE_NO_WINDOW)
+        if after != times or after_duration != duration or int(audio.strip()) <= 0:
+            return False
+        os.replace(tmp, vp)
+        return True
+    except (OSError, KeyError, ValueError, IndexError, CaptureError, subprocess.SubprocessError):
+        return False
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def _file_has_audio_stream(video_path: str) -> bool:
+    """Directly probe `a:0` (independent of video-only `probe_video_file()`) to detect an existing audio stream."""
+    ffprobe = _find_ffmpeg_tool("ffprobe.exe")
+    if not ffprobe or not Path(video_path).is_file():
+        return False
+    try:
+        out = subprocess.check_output(
+            [ffprobe, "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", video_path],
+            text=True, timeout=15, creationflags=subprocess.CREATE_NO_WINDOW,
+        ).strip()
+        return bool(out)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _mux_and_verify_session_audio(st: dict[str, Any], out_path: str, audio_codec: str = "") -> tuple[bool, str]:
+    """Verify session audio status, mux aligned audio into `out_path` with explicit codec, and refresh `st['ffprobe']`."""
+    aud_info = st.get("audio")
+    if not isinstance(aud_info, dict) or not aud_info.get("ok", False):
+        return False, f"Audio capture reported failure: {(aud_info or {}).get('last_error', 'missing_audio_stats')}"
+    codec = (audio_codec or str(st.get("audio_codec") or "")).strip().lower()
+    if not codec:
+        return False, "audio_codec_required_for_mux_delivery: refusing implicit codec selection"
+    muxed = mux_qpc_aligned_audio(out_path, aud_info, int(st.get("first_video_qpc_us") or 0), audio_codec=codec)
+    st["audio_muxed"] = muxed
+    if not muxed:
+        return False, "Requested audio mux did not pass coverage, video timeline, and audio-track verification"
+    st["ffprobe"] = probe_video_file(out_path)
+    return True, ""
+
+
+def _verify_native_wav_deliverables(st: dict[str, Any]) -> tuple[bool, str]:
+    aud_info = st.get("audio")
+    if not isinstance(aud_info, dict):
+        return False, "Missing audio status metadata for session_audio=True"
+    if not aud_info.get("ok", False):
+        return False, f"Audio capture reported failure: {aud_info.get('last_error', 'unknown_audio_error')}"
+    if aud_info.get("silent_due_to_session_mute") and not (aud_info.get("ok") is True and st.get("allow_session_mute") is True):
+        return False, "Audio capture detected silent_due_to_session_mute: game stopped upstream render packets under session mute"
+
+    sidecar_p = aud_info.get("sidecar_path")
+    if sidecar_p:
+        sp = Path(sidecar_p)
+        if not sp.is_file() or sp.stat().st_size <= 0:
+            return False, f"Audio evidence sidecar missing or empty: {sidecar_p}"
+        try:
+            json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return False, f"Audio evidence sidecar unreadable ({sidecar_p}): {exc}"
+
+    if aud_info.get("backend") == "video_only":
+        return True, ""
+
+    tracks = aud_info.get("tracks") or []
+    wav_paths: list[str] = []
+    if tracks:
+        for tr in tracks:
+            wp = tr.get("wav_path")
+            if wp:
+                wav_paths.append(str(wp))
+    elif aud_info.get("output_path"):
+        wav_paths.append(str(aud_info["output_path"]))
+
+    if not wav_paths:
+        return False, "No native WAV output path reported for session audio"
+
+    for wp in wav_paths:
+        p = Path(wp)
+        if not p.is_file() or p.stat().st_size < 80:
+            return False, f"Native WAV deliverable missing or truncated: {wp}"
+        if not _file_has_audio_stream(wp):
+            return False, f"ffprobe failed to verify audio stream in native WAV: {wp}"
+    return True, ""
+
+
+def _verify_session_audio_deliverables(st: dict[str, Any], out_path: str) -> tuple[bool, str]:
+    """Unified audio deliverable verification for `record`, `stop`, and `wait` (zero implicit preset codec!)."""
+    if not st.get("session_audio"):
+        return True, ""
+    aud_info = st.get("audio") or {}
+    if isinstance(aud_info, dict) and aud_info.get("silent_due_to_session_mute") and not (
+        aud_info.get("ok") is True and st.get("allow_session_mute") is True
+    ):
+        return False, "Audio capture detected silent_due_to_session_mute"
+
+    has_embedded_audio = _file_has_audio_stream(out_path)
+    raw_delivery = str(st.get("audio_delivery") or "").strip().lower()
+    if not raw_delivery:
+        # Backward-compat with pre-v1.3 status mocks where an already-muxed realtime MP4 has no `audio_delivery` key.
+        raw_delivery = "mux" if has_embedded_audio else "wav"
+
+    if raw_delivery == "wav":
+        if has_embedded_audio:
+            st["audio_muxed"] = True
+        else:
+            st["audio_muxed"] = False
+        ok_wav, err_wav = _verify_native_wav_deliverables(st)
+        st["audio_wav_verified"] = ok_wav
+        return ok_wav, err_wav
+
+    # Explicit `mux` or `both`
+    if has_embedded_audio:
+        st["audio_muxed"] = True
+        if raw_delivery == "both":
+            ok_wav, err_wav = _verify_native_wav_deliverables(st)
+            st["audio_wav_verified"] = ok_wav
+            return ok_wav, err_wav
+        return True, ""
+
+    # Embedded audio not yet present: only loopback QPC mux fallback runs host-side (requiring explicit audio_codec
+    # AND explicit allow_unverified_audio_mux when status carries Tier 3 / unverified film_sync metadata!).
+    is_loopback_fallback = (st.get("pacing_mode") == "realtime") or (
+        isinstance(aud_info, dict) and aud_info.get("backend") == "process_loopback"
+    )
+    if is_loopback_fallback:
+        explicit_unverified = isinstance(aud_info, dict) and (
+            aud_info.get("film_sync_verified") is False or aud_info.get("tier") == "tier3_wallclock_reference"
+        )
+        if explicit_unverified and not st.get("allow_unverified_audio_mux"):
+            return False, "refused_mux_of_unverified_audio_tier: allow_unverified_audio_mux is required for Tier 3 mux"
+        ok_m, err_m = _mux_and_verify_session_audio(st, out_path)
+        if not ok_m:
+            return False, err_m
+        if raw_delivery == "both":
+            ok_wav, err_wav = _verify_native_wav_deliverables(st)
+            st["audio_wav_verified"] = ok_wav
+            return ok_wav, err_wav
+        return True, ""
+
+    return False, f"Requested audio_delivery='{raw_delivery}' did not produce embedded audio stream in {out_path}"
+
+
+def generate_contact_sheet(
+    video_path: str,
+    out_jpg: str | None = None,
+    cols: int = 4,
+    rows: int = 4,
+    probe_info: dict[str, Any] | None = None,
+) -> str | None:
+    """Generate a single timestamped NxM JPEG grid reusing `probe_info` and spanning exact frame 0 .. N-1!"""
+    ffmpeg = _find_ffmpeg_tool("ffmpeg.exe")
+    if not ffmpeg or not Path(video_path).is_file():
+        return None
+
+    info = probe_info if probe_info is not None else probe_video_file(video_path)
+    streams = info.get("streams") or []
+    if not streams:
+        return None
+    st = streams[0]
+    total_frames = int(st.get("nb_read_frames") or 0)
+    if total_frames <= 0:
+        return None
+
+    grid_n = max(1, cols * rows)
+    if total_frames <= grid_n:
+        indices = list(range(total_frames))
+    else:
+        indices = sorted({round(i * (total_frames - 1) / (grid_n - 1)) for i in range(grid_n)})
+
+    select_expr = "+".join(f"eq(n\\,{idx})" for idx in indices)
+    dest = out_jpg or str(Path(video_path).with_suffix(".contact_sheet.jpg"))
+
+    font_candidates = [
+        Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "consola.ttf",
+        Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "arial.ttf",
+    ]
+    font_arg = ""
+    for fc in font_candidates:
+        if fc.is_file():
+            escaped_font = fc.as_posix().replace(":", r"\:")
+            font_arg = f"fontfile='{escaped_font}':"
+            break
+
+    draw_part = (
+        f"drawtext={font_arg}text='f=%{{n}} t=%{{pts\\:hms}}':x=8:y=8:fontsize=16:fontcolor=white:box=1:boxcolor=black@0.65,"
+        if font_arg else ""
+    )
+    vf = (
+        f"select='{select_expr}',"
+        f"scale=480:-2,"
+        f"{draw_part}"
+        f"tile={cols}x{rows}"
+    )
+    res = subprocess.run(
+        [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", video_path, "-vf", vf, "-fps_mode", "passthrough", "-frames:v", "1", "-q:v", "3", dest],
+        check=False, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW,
+    )
+    if res.returncode != 0 or not Path(dest).is_file():
+        subprocess.run(
+            [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-threads", "0", "-i", video_path, "-vf", vf, "-vsync", "0", "-frames:v", "1", "-q:v", "3", dest],
+            check=False, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+    return dest if Path(dest).is_file() else None
+
+
+def _emit_rpc_result(res: dict[str, Any]) -> int:
+    ok = bool(res.get("ok", False))
+    stream = sys.stdout if ok else sys.stderr
+    print(json.dumps(res, indent=2, ensure_ascii=False), file=stream)
+    return 0 if ok else 1
+
+
+def _verify_completed_session(
+    st: dict[str, Any],
+    expected_session_id: int | None,
+    out_path: str | None,
+    min_mtime_ns: int | None = None,
+) -> tuple[bool, str]:
+    """Strict session & deliverable verification (`Correctness #5`):
+    Requires `state == completed`, `session_id` match, target `output_path` identity, AND exact frame parity
+    (`ffprobe.nb_read_frames == encoded_frames == expected_frames`)!
+    """
+    if expected_session_id is not None and st.get("session_id") != expected_session_id:
+        return False, f"Session ID mismatch (expected {expected_session_id}, got {st.get('session_id')})"
+    if st.get("recording") or st.get("state") != "completed":
+        return False, f"Session did not reach completed state (state={st.get('state')}, stop_reason={st.get('stop_reason')}, last_error={st.get('last_error')})"
+    if not st.get("ok", False):
+        return False, f"Capture failed: {st.get('stop_reason')} ({st.get('last_error')})"
+
+    enc_frames = int(st.get("encoded_frames") or 0)
+    exp_frames = int(st.get("expected_frames") if st.get("expected_frames") is not None else enc_frames)
+    if enc_frames <= 0:
+        return False, f"Zero frames encoded (stop_reason={st.get('stop_reason')}, last_error={st.get('last_error')})"
+    if exp_frames > 0 and enc_frames != exp_frames:
+        return False, f"Encoded frame count ({enc_frames}) != expected accepted frames ({exp_frames})"
+
+    if out_path:
+        p = Path(out_path)
+        if not p.is_file() or p.stat().st_size <= 0:
+            return False, f"Output video {out_path} missing or empty"
+        st_out = st.get("output_path")
+        if st_out and os.path.normcase(os.path.abspath(st_out)) != os.path.normcase(os.path.abspath(out_path)):
+            return False, f"Output path mismatch (status reported {st_out}, expected {out_path})"
+        if min_mtime_ns is not None and p.stat().st_mtime_ns < min_mtime_ns:
+            return False, f"Output file {out_path} predates current session (stale file)"
+        streams = (st.get("ffprobe") or {}).get("streams") or []
+        if not streams:
+            return False, f"ffprobe found no video stream in {out_path}"
+        nb_read = int(streams[0].get("nb_read_frames") or 0)
+        if nb_read <= 0:
+            return False, f"Output video {out_path} contains 0 decodable frames"
+        if nb_read != enc_frames:
+            return False, f"Decoded frame count ({nb_read}) != encoded_frames ({enc_frames}) in {out_path}"
+    return True, ""
+
+
+def run_doctor(pid: int | None, pipe: str | None) -> dict[str, Any]:
+    report: dict[str, Any] = {
+        "ffmpeg": _find_ffmpeg_tool("ffmpeg.exe"),
+        "ffprobe": _find_ffmpeg_tool("ffprobe.exe"),
+        "gpus": query_gpu_vram_status(),
+        "running_games": discover_ue_game_processes(),
+        "issues": [],
+        "recommendations": [],
+    }
+
+    if not report["ffmpeg"]:
+        report["issues"].append("CRITICAL: ffmpeg.exe not found. Set UECAP_FFMPEG_PATH or install FFmpeg.")
+
+    for g in report["gpus"]:
+        free_mib = g.get("vram_free_mib")
+        if free_mib is not None and free_mib < 2800:
+            report["issues"].append(
+                f"LOW_FREE_VRAM ({free_mib:.0f} MiB free on {g['name']}): close background GPU renderers "
+                "or use `--low-vram` / `agent_fast` / `low_vram_safe` profile to avoid 4K D3D12 DeviceRemoved."
+            )
+
+    target_game = report["running_games"][0] if len(report["running_games"]) == 1 else None
+    if target_game:
+        cmdline_lower = (target_game.get("cmdline") or "").lower()
+        if "-usefixedtimestep" in cmdline_lower:
+            report["issues"].append(
+                "CLI_FIXED_TIMESTEP_TRAP: Game was launched with `-UseFixedTimeStep`, which locks UE5 Shipping "
+                "to 1/30s (0.0333s) and ignores `GEngine->FixedFrameRate=60` (causing 2x fast-forward)! Relaunch without `-UseFixedTimeStep`."
+            )
+        report["engine_ini_overrides"] = audit_local_engine_ini(target_game.get("project"))
+
+    if pipe or pid or target_game:
+        try:
+            p_name, _ = resolve_pipe(pid, pipe)
+            st = pipe_rpc(p_name, {"op": "status"}, timeout_s=4.0)
+            report["plugin_status"] = st
+            caps = st.get("gpu_capabilities") or {}
+            if caps.get("vram_budget_mib"):
+                report["active_adapter_dxgi_budget"] = {
+                    "gpu_name": st.get("gpu_name"),
+                    "vram_total_mib": caps.get("vram_mib"),
+                    "dxgi_budget_mib": caps.get("vram_budget_mib"),
+                    "dxgi_usage_mib": caps.get("vram_usage_mib"),
+                }
+            report["hardware_encoders"] = pipe_rpc(p_name, {"op": "probe_encoders"}, timeout_s=12.0)
+        except Exception as exc:
+            report["plugin_connection_note"] = str(exc)
+
+    return report
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="uecap_agent", description="UE4SS Universal Capture Agent Controller")
+    ap.add_argument("--pid", type=int, help="Target game PID (auto-discovered if omitted)")
+    ap.add_argument("--pipe", help=r"Explicit Named Pipe path (e.g. \\.\pipe\ue4ss_capture_1234)")
+    ap.add_argument("--launch-mode", choices=["attach", "background", "foreground"], default="attach",
+                    help="Attach to running process, or launch --exe in background (zero focus steal) or foreground")
+    ap.add_argument("--exe", help="Game executable path when --launch-mode is background or foreground")
+    ap.add_argument("--launch-args", default="", help="Optional command-line arguments when launching --exe")
+    ap.add_argument("--steam-app-id", default="", help="Explicit SteamAppId/SteamGameId/SteamOverlayGameId override")
+    ap.add_argument("--wait-pipe", type=float, default=45.0, help="Seconds to wait for UECapture pipe when launching --exe")
+    ap.add_argument("--no-sound", action="store_true", help="Pass -nosound when launching --exe (forbidden with audio capture)")
+    ap.add_argument("--mute-boot", action="store_true", help="WASAPI mute process tree during boot/prep (conflicts with --capture-audio)")
+    ap.add_argument("--mute-until-record", action="store_true", help="WASAPI mute during boot/prep and restore before recording")
+
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("doctor", help="Audit GPU VRAM, DXGI budget, hardware encoders, CLI flags, and Engine.ini CVars")
+    sub.add_parser("status", help="Query live SwapChain RHI, resolution, pixel format, FPS, and capture counters")
+    sub.add_parser("probe", help="Probe available hardware encoders (NVENC / AMF / QSV / MF / CPU)")
+
+    p_win = sub.add_parser("window-ctl", help="Query or adjust game window occlusion state without stealing focus")
+    p_win.add_argument("--mode", choices=["query", "keep", "unocclude_bottom", "unocclude_noactivate", "restore"], default="query")
+    p_win.add_argument("--force-if-foreground", action="store_true")
+
+    p_mute = sub.add_parser("mute-process", help="Query, apply, or restore WASAPI ISimpleAudioVolume mute for process tree")
+    p_mute.add_argument("--mode", choices=["query", "mute", "unmute", "restore"], default="query")
+
+    p_astart = sub.add_parser("audio-start", help="Start isolated WASAPI Process-Tree Loopback WAV capture")
+    p_astart.add_argument("-o", "--output", required=True, help="Output .wav path")
+    p_astart.add_argument("--duration", type=float, default=3600.0)
+    p_astart.add_argument("--start-timeout", type=float, default=None,
+                          help="Start RPC deadline in seconds (default: 30s cold-start budget)")
+
+    sub.add_parser("audio-stop", help="Stop Process-Tree Loopback WAV capture and return QPC sync stats")
+    sub.add_parser("audio-status", help="Query Process-Tree Loopback WAV capture stats")
+
+    p_cam = sub.add_parser("camera-ctl", help="Configure optional CameraActor lock / follow / tripod controller")
+    p_cam.add_argument("--json", default="", help="Full camera_ctl JSON payload")
+    p_cam.add_argument("--mode", default="", help="keep | native_seq | restore | tripod | wide | fixed | follow")
+    p_cam.add_argument("--wait-ms", type=int, default=3000)
+
+    p_seq = sub.add_parser("sequence-ctl", help="Configure optional LevelSequence playback ranges")
+    p_seq.add_argument("--json", required=True, help="sequence_playback_ranges JSON array or object payload")
+    p_seq.add_argument("--wait-ms", type=int, default=3000)
+
+    p_trig = sub.add_parser("trigger-timeline", help="Manually trigger armed camera_ctl keyframe timeline")
+    p_trig.add_argument("--source", default="manual")
+    p_trig.add_argument("--wait-ms", type=int, default=3000)
+
+    sub.add_parser("camera-status", help="Query CameraSequencerController status")
+
+    p_rcam = sub.add_parser("restore-camera", help="LIFO restore camera_ctl overrides")
+    p_rcam.add_argument("--wait-ms", type=int, default=3000)
+
+    p_rall = sub.add_parser("restore-all", help="LIFO restore all CameraSequencerController and EngineGT overrides")
+    p_rall.add_argument("--wait-ms", type=int, default=3000)
+
+    p_start = sub.add_parser("start", help="Start non-blocking background capture")
+    p_rec = sub.add_parser("record", help="Start capture, wait for final completion, verify parity, and emit contact sheet")
+
+    for p in (p_start, p_rec):
+        p.add_argument("-o", "--output", required=True, help="Output .mp4 / .mkv path")
+        p.add_argument("--fps", type=float, default=60.0, help="Target output video FPS (default: 60)")
+        p.add_argument("--codec", choices=["auto", "hevc", "h264", "av1"], default="auto")
+        p.add_argument("--chroma", choices=["420", "422", "444"], default="420")
+        p.add_argument("--quality-mode", choices=["turbo_ull", "balanced", "master_uhq"], default="balanced")
+        p.add_argument("--encoder", default="auto", help="auto | nvenc | amf | qsv | mf | software | exact codec")
+        p.add_argument("--no-zero-copy", action="store_true", help="Disable In-VRAM Zero-Copy and force Readback pipe")
+        p.add_argument("--split-strips", type=int, choices=[0, 2, 3, 4], default=0)
+        p.add_argument("--pacing", choices=["every_present", "game_tick", "realtime"], default="every_present")
+        p.add_argument("--duration", type=float, default=0.0, help="Auto-stop after N video seconds (0 = manual stop)")
+        p.add_argument("--max-frames", type=int, default=0, help="Auto-stop after exact frame count")
+        p.add_argument("--skip-initial", type=int, default=0, help="Skip initial N frames")
+        p.add_argument("--trigger-on-motion", action="store_true")
+        p.add_argument("--stop-on-idle", type=int, default=0)
+        p.add_argument("--downscale", type=int, choices=[1, 2], default=1)
+        p.add_argument("--qp", type=int, default=20)
+        p.add_argument("--cq", type=int, help="Alias for --qp / VBR constant quality target")
+        p.add_argument("--preset", default="", help="Optional explicit HW encoder preset (e.g. p1..p7)")
+        p.add_argument("--rc", choices=["", "constqp", "vbr", "cbr"], default="")
+        p.add_argument("--bitrate-kbps", type=int, default=0)
+        p.add_argument("--maxrate-kbps", type=int, default=0)
+        p.add_argument("--multipass", choices=["", "disabled", "qres", "fullres"], default="")
+        p.add_argument("--bframes", type=int, default=-1)
+        p.add_argument("--spatial-aq", dest="spatial_aq", action="store_true", default=None)
+        p.add_argument("--no-spatial-aq", dest="spatial_aq", action="store_false")
+        p.add_argument("--temporal-aq", action="store_true", default=None)
+        p.add_argument("--faststart", action="store_true", help="Emit +faststart MP4 instead of fragmented MP4")
+        p.add_argument("--window-mode", choices=["keep", "unocclude_bottom", "unocclude_noactivate"], default="keep")
+        p.add_argument("--restore-window", action="store_true")
+        p.add_argument("--capture-audio", action="store_true", help="Capture deterministic upstream or Process-Tree WASAPI audio")
+        p.add_argument("--audio-wav", default="", help="Optional explicit master .wav path for session audio")
+        p.add_argument("--audio-mode", choices=["auto", "deterministic", "realtime", "calibration"], default="auto",
+                       help="Audio backend policy: auto | deterministic | realtime | calibration")
+        p.add_argument("--audio-max-tier", choices=["", "tier1", "tier2", "tier3"], default="",
+                       help="Maximum accepted audio honesty tier (tier1 | tier2 | tier3)")
+        p.add_argument("--audio-delivery", choices=["wav", "mux", "both"], default="wav",
+                       help="Audio deliverable mode: wav (default raw master, no preset codec) | mux | both")
+        p.add_argument("--audio-codec", default="",
+                       help="Explicit audio codec required when --audio-delivery is mux or both (e.g. alac, flac, pcm_s24le, pcm_f32le, aac)")
+        p.add_argument("--audio-mix-policy", choices=["native_tracks", "explicit_mix"], default="native_tracks",
+                       help="Multi-stream policy: native_tracks (default lossless split) | explicit_mix (anti-aliased FIR)")
+        p.add_argument("--audio-mix-rate", type=int, default=0, help="Target sample rate when --audio-mix-policy explicit_mix")
+        p.add_argument("--audio-mix-channels", type=int, default=0, help="Target channel count when --audio-mix-policy explicit_mix")
+        p.add_argument("--no-suppress-speakers", action="store_true",
+                       help="Disable per-stream hardware speaker silence suppression during deterministic capture")
+        p.add_argument("--allow-video-only-on-audio-unavailable", action="store_true",
+                       help="Gracefully produce video_only sidecar instead of failing when no active render stream exists")
+        p.add_argument("--allow-session-mute", action="store_true",
+                       help="Allow --mute-boot/session-mute with upstream deterministic capture (still audited for game-stopped upstream packets)")
+        p.add_argument("--allow-unverified-audio-mux", action="store_true",
+                       help="Explicitly allow muxing Tier 2 / Tier 3 audio when --audio-delivery mux/both is requested")
+        p.add_argument("--engine-opts-json", default="", help="Optional reversible GameThread options JSON")
+        p.add_argument("--clear-camera-fade", choices=["false", "true", "force_clear", "assert_not_fading"], default="",
+                       help="Camera fade policy: false | true/assert_not_fading | force_clear")
+        p.add_argument("--camera-ctl-json", default="", help="Optional session-scoped camera_ctl JSON config")
+        p.add_argument("--sequence-ranges-json", default="", help="Optional session-scoped sequence_playback_ranges JSON array")
+        p.add_argument("--restore-mute", action="store_true", help="Restore saved WASAPI mute state after session")
+        p.add_argument("--low-vram", action="store_true")
+        p.add_argument("--no-10bit", action="store_true")
+        p.add_argument("--preserve-hdr10", action="store_true", help="Preserve native ST.2084 PQ BT.2020 when SwapChain is HDR10")
+        p.add_argument("--source-color-space", choices=["auto", "sdr", "hdr10_pq", "scrgb"], default="auto",
+                       help="Source swapchain color space (auto uses explicit SetColorSpace1 / UE HDR CVars)")
+        p.add_argument("--start-timeout", type=float, default=None,
+                       help="Start RPC deadline in seconds (default: >= 60s cold-start budget)")
+        p.add_argument("--contact-sheet", action="store_true")
+
+    p_stop = sub.add_parser("stop", help="Stop active capture, flush GPU ring, and verify output")
+    p_stop.add_argument("--timeout", type=float, default=30.0, help="Native stop drain budget in seconds (default: 30)")
+    p_stop.add_argument("--restore-mute", action="store_true", help="Restore saved WASAPI mute state for target PID")
+    p_stop.add_argument("--contact-sheet", action="store_true")
+
+    p_wait = sub.add_parser("wait", help="Wait until active capture finishes over Named Pipe")
+    p_wait.add_argument("--timeout", type=float, default=300.0)
+    p_wait.add_argument("--contact-sheet", action="store_true")
+
+    ns = ap.parse_args(argv)
+    mute_snapshot: dict[tuple[str, str, int], bool] = {}
+    launch_cmdline = ns.launch_args or ""
+
+    try:
+        if ns.cmd == "doctor":
+            print(json.dumps(run_doctor(ns.pid, ns.pipe), indent=2, ensure_ascii=False))
+            return 0
+
+        if ns.cmd == "mute-process":
+            pipe_pid: int | None = None
+            if ns.pipe:
+                pipe_pid = _extract_pid_from_pipe(ns.pipe)
+                if pipe_pid is None and ns.pid is not None:
+                    st_probe = pipe_rpc(ns.pipe, {"op": "status"}, timeout_s=2.0)
+                    if isinstance(st_probe.get("pid"), int) and st_probe["pid"] > 0:
+                        pipe_pid = int(st_probe["pid"])
+                if ns.pid is not None:
+                    if pipe_pid is None:
+                        raise CaptureError(
+                            f"Cannot verify that --pipe {ns.pipe} serves --pid {ns.pid}: pipe status reported no pid"
+                        )
+                    if pipe_pid != ns.pid:
+                        raise CaptureError(f"--pid {ns.pid} conflicts with --pipe target PID {pipe_pid} ({ns.pipe})")
+            target_pid = pipe_pid or ns.pid
+            if not target_pid:
+                pipe_hint, proc_info = resolve_pipe(ns.pid, ns.pipe)
+                target_pid = (proc_info or {}).get("pid") or _extract_pid_from_pipe(pipe_hint)
+                if not target_pid:
+                    try:
+                        st_probe = pipe_rpc(pipe_hint, {"op": "status"}, timeout_s=2.0)
+                        if isinstance(st_probe.get("pid"), int) and st_probe["pid"] > 0:
+                            target_pid = int(st_probe["pid"])
+                    except Exception:
+                        pass
+            if not target_pid:
+                raise CaptureError("Could not determine target PID for mute-process")
+            if ns.mode == "query":
+                res_m: Any = {"ok": True, "pid": target_pid, "sessions": query_process_audio_mute(target_pid)}
+            elif ns.mode in ("mute", "unmute"):
+                snap = _load_mute_snapshot_file(target_pid)
+                had_prior_snap = bool(snap)
+                try:
+                    snap, changed = set_process_audio_mute(target_pid, ns.mode == "mute", snapshot=snap)
+                except CaptureError as exc:
+                    if snap:
+                        try:
+                            restore_process_audio_mute(snap, root_pid=target_pid)
+                        except CaptureError as r_exc:
+                            snap_path = _save_mute_snapshot_file(target_pid, snap)
+                            raise CaptureError(
+                                f"{exc}; rollback failed (snapshot preserved at {snap_path}): {r_exc}"
+                            ) from exc
+                        if had_prior_snap:
+                            snap_path = _save_mute_snapshot_file(target_pid, snap)
+                            raise CaptureError(
+                                f"{exc} (rolled back partial change; prior snapshot preserved at {snap_path})"
+                            ) from exc
+                        raise CaptureError(f"{exc} (rolled back partial mute change)") from exc
+                    raise
+                _save_mute_snapshot_file(target_pid, snap)
+                res_m = {"ok": True, "pid": target_pid, "mode": ns.mode, "sessions": changed}
+            else:
+                snap = _load_mute_snapshot_file(target_pid)
+                stats = restore_process_audio_mute(snap, root_pid=target_pid)
+                _mute_state_file(target_pid).unlink(missing_ok=True)
+                res_m = {"ok": True, "pid": target_pid, "mode": "restore", **stats}
+            print(json.dumps(res_m, indent=2, ensure_ascii=False))
+            return 0
+
+        if getattr(ns, "start_timeout", None) is not None and ns.start_timeout <= 0:
+            raise CaptureError("--start-timeout must be greater than 0")
+
+        wants_audio_precheck = (ns.cmd == "audio-start") or (ns.cmd in ("start", "record") and bool(getattr(ns, "capture_audio", False)))
+        eff_audio_mode = "realtime" if ns.cmd == "audio-start" else getattr(ns, "audio_mode", "auto")
+        eff_pacing = "realtime" if ns.cmd == "audio-start" else getattr(ns, "pacing", "every_present")
+        eff_allow_sess_mute = False if ns.cmd == "audio-start" else bool(getattr(ns, "allow_session_mute", False))
+        if ns.cmd in ("start", "record") and bool(getattr(ns, "capture_audio", False)):
+            _validate_audio_delivery_options(ns.output, ns.audio_delivery, ns.audio_codec, getattr(ns, "audio_wav", "") or "")
+            mode_low = (ns.audio_mode or "auto").strip().lower()
+            pacing_low = (ns.pacing or "every_present").strip().lower()
+            is_det_audio = (mode_low == "deterministic") or (mode_low == "auto" and pacing_low != "realtime")
+            if not is_det_audio:
+                max_tier_low = (ns.audio_max_tier or "").strip().lower()
+                if max_tier_low in ("tier1", "tier2"):
+                    raise CaptureError(
+                        f"audio_tier_exceeds_max_tier: loopback/realtime audio is tier3_wallclock_reference and exceeds --audio-max-tier {ns.audio_max_tier}."
+                    )
+                deliv_low = (ns.audio_delivery or "wav").strip().lower()
+                if deliv_low in ("mux", "both") and not ns.allow_unverified_audio_mux:
+                    raise CaptureError(
+                        "refused_mux_of_unverified_audio_tier: loopback/realtime audio (tier3_wallclock_reference) requires --allow-unverified-audio-mux for mux/both delivery."
+                    )
+        if wants_audio_precheck:
+            validate_audio_capture_preconditions(
+                capture_audio=True,
+                launch_args=launch_cmdline,
+                no_sound=ns.no_sound,
+                mute_boot=ns.mute_boot,
+                mute_until_record=ns.mute_until_record,
+                check_live_sessions=False,
+                audio_mode=eff_audio_mode,
+                pacing=eff_pacing,
+                allow_session_mute=eff_allow_sess_mute,
+            )
+
+        proc_info: dict[str, Any] | None = None
+        pipe_name = ""
+        target_pid: int | None = None
+        keep_mute_for_session = False
+        boot_mute_applied_in_launch = False
+        mute_loaded_from_disk = False
+        prior_snap: dict[tuple[str, str, int], bool] = {}
+        pre_unmute_snap: dict[tuple[str, str, int], bool] = {}
+        unmuted_for_record = False
+        initial_st_probe: dict[str, Any] | None = None
+        cur_st_probe: dict[str, Any] | None = None
+        start_rejected_active = False
+        rejected_audio_capture_active = False
+        rejected_capture_audio_flag: bool | None = None
+        session_rc: int | None = None
+        restore_mute_err: str | None = None
+        restore_snap_path: str | None = None
+        active_exc: Exception | None = None
+        try:
+            if ns.launch_mode in ("background", "foreground") and ns.exe:
+                pipe_name, launched_pid = launch_ue_game(
+                    ns.exe,
+                    ns.launch_args,
+                    ns.launch_mode,
+                    wait_pipe_s=ns.wait_pipe,
+                    steam_app_id=ns.steam_app_id or None,
+                    no_sound=ns.no_sound,
+                    mute_boot=ns.mute_boot,
+                    mute_until_record=ns.mute_until_record,
+                    mute_snapshot=mute_snapshot,
+                )
+                target_pid = launched_pid
+                boot_mute_applied_in_launch = bool(ns.mute_boot or ns.mute_until_record)
+            else:
+                pipe_name, proc_info = resolve_pipe(ns.pid, ns.pipe)
+                pipe_pid = (proc_info or {}).get("pid") or _extract_pid_from_pipe(pipe_name)
+                need_status_pid_check = (
+                    (pipe_pid is None)
+                    or (ns.pid is not None and ns.pipe is not None)
+                    or wants_audio_precheck
+                    or bool(ns.mute_boot)
+                    or bool(ns.mute_until_record)
+                    or (ns.cmd == "stop" and bool(ns.restore_mute))
+                )
+                if need_status_pid_check:
+                    server_pid: int | None = None
+                    status_probe_err: Exception | None = None
+                    try:
+                        st_probe = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=2.0)
+                        initial_st_probe = st_probe
+                        if isinstance(st_probe.get("pid"), int) and st_probe["pid"] > 0:
+                            server_pid = int(st_probe["pid"])
+                    except Exception as exc:
+                        status_probe_err = exc
+                    if ns.pid is not None and ns.pipe is not None:
+                        resolved_pipe_pid = server_pid or pipe_pid
+                        if resolved_pipe_pid is None:
+                            detail = f": {status_probe_err}" if status_probe_err else ": status probe reported no pid"
+                            raise CaptureError(
+                                f"Cannot verify that custom --pipe {pipe_name} serves --pid {ns.pid}{detail}"
+                            )
+                        if resolved_pipe_pid != ns.pid:
+                            raise CaptureError(
+                                f"--pid {ns.pid} conflicts with pipe {pipe_name} server PID {resolved_pipe_pid}"
+                            )
+                    if server_pid is not None:
+                        if pipe_pid is not None and server_pid != pipe_pid:
+                            raise CaptureError(
+                                f"Pipe {pipe_name} server reported PID {server_pid}, expected {pipe_pid}"
+                            )
+                        pipe_pid = server_pid
+                target_pid = pipe_pid or ns.pid
+
+            resolved_target_cmdline = (
+                str(proc_info["cmdline"])
+                if (proc_info and proc_info.get("cmdline_ok") and target_pid == proc_info.get("pid"))
+                else None
+            )
+            if not boot_mute_applied_in_launch and target_pid and (ns.mute_boot or ns.mute_until_record):
+                loaded_snap = _load_mute_snapshot_file(target_pid)
+                if loaded_snap:
+                    prior_snap = dict(loaded_snap)
+                    mute_snapshot.update(prior_snap)
+                    mute_loaded_from_disk = True
+
+            if ns.cmd == "status":
+                print(json.dumps(pipe_rpc(pipe_name, {"op": "status"}), indent=2, ensure_ascii=False))
+                session_rc = 0
+            elif ns.cmd == "probe":
+                print(json.dumps(pipe_rpc(pipe_name, {"op": "probe_encoders"}, timeout_s=20.0), indent=2, ensure_ascii=False))
+                session_rc = 0
+            elif ns.cmd == "window-ctl":
+                win_req: dict[str, Any] = {"op": "window_ctl", "mode": ns.mode}
+                if ns.force_if_foreground:
+                    win_req["force_if_foreground"] = True
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, win_req))
+            elif ns.cmd == "camera-status":
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "camera_status"}))
+            elif ns.cmd == "camera-ctl":
+                cam_req: dict[str, Any] = {"op": "camera_ctl", "wait_ms": ns.wait_ms}
+                if ns.json:
+                    parsed = json.loads(ns.json)
+                    if not isinstance(parsed, dict):
+                        raise CaptureError("--json for camera-ctl must be a JSON object")
+                    cam_req.update(parsed)
+                    cam_req["op"] = "camera_ctl"
+                if ns.mode:
+                    cam_req["mode"] = ns.mode
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, cam_req))
+            elif ns.cmd == "sequence-ctl":
+                parsed_seq = json.loads(ns.json)
+                if isinstance(parsed_seq, list):
+                    seq_req: dict[str, Any] = {"op": "sequence_ctl", "ranges": parsed_seq, "wait_ms": ns.wait_ms}
+                elif isinstance(parsed_seq, dict):
+                    seq_req = {**parsed_seq, "op": "sequence_ctl"}
+                    seq_req.setdefault("wait_ms", ns.wait_ms)
+                else:
+                    raise CaptureError("--json for sequence-ctl must be a JSON array or object")
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, seq_req))
+            elif ns.cmd == "trigger-timeline":
+                session_rc = _emit_rpc_result(
+                    pipe_rpc(pipe_name, {"op": "trigger_timeline", "source": ns.source, "wait_ms": ns.wait_ms})
+                )
+            elif ns.cmd == "restore-camera":
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "restore_camera", "wait_ms": ns.wait_ms}))
+            elif ns.cmd == "restore-all":
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "restore_all", "wait_ms": ns.wait_ms}))
+            elif ns.cmd == "audio-start":
+                cur_st_probe = initial_st_probe
+                if ns.mute_until_record:
+                    try:
+                        cur_st_probe = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=1.0)
+                    except Exception:
+                        pass
+                if ns.mute_until_record and target_pid and mute_snapshot and not _is_status_session_active(cur_st_probe):
+                    pre_unmute_snap = dict(mute_snapshot)
+                    restore_process_audio_mute(mute_snapshot, root_pid=target_pid)
+                    mute_snapshot.clear()
+                    unmuted_for_record = True
+                validate_audio_capture_preconditions(
+                    capture_audio=True,
+                    launch_args=launch_cmdline,
+                    no_sound=ns.no_sound,
+                    mute_boot=ns.mute_boot,
+                    mute_until_record=ns.mute_until_record,
+                    target_pid=target_pid,
+                    target_cmdline=resolved_target_cmdline,
+                )
+                out_wav = str(Path(ns.output).resolve())
+                aud_res = pipe_rpc(
+                    pipe_name,
+                    {"op": "audio_start", "output_path": out_wav, "duration_sec": ns.duration},
+                    timeout_s=ns.start_timeout,
+                )
+                if not aud_res.get("ok"):
+                    if "capture_audio_active" in aud_res and isinstance(aud_res.get("capture_audio_active"), bool):
+                        rejected_capture_audio_flag = aud_res["capture_audio_active"]
+                        if rejected_capture_audio_flag:
+                            rejected_audio_capture_active = True
+                    err_low = str(aud_res.get("error") or "").lower()
+                    if "still active" in err_low or "already" in err_low or "recording" in err_low or "owns_audio" in err_low:
+                        start_rejected_active = True
+                    if "owns_audio" in err_low or "independent audio recording" in err_low or "already" in err_low:
+                        rejected_audio_capture_active = True
+                elif unmuted_for_record:
+                    if mute_loaded_from_disk and target_pid:
+                        _mute_state_file(target_pid).unlink(missing_ok=True)
+                        mute_loaded_from_disk = False
+                    unmuted_for_record = False
+                session_rc = _emit_rpc_result(aud_res)
+            elif ns.cmd == "audio-stop":
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "audio_stop"}))
+            elif ns.cmd == "audio-status":
+                session_rc = _emit_rpc_result(pipe_rpc(pipe_name, {"op": "audio_status"}))
+            elif ns.cmd in ("start", "record"):
+                cur_st_probe = initial_st_probe
+                if ns.mute_boot or ns.mute_until_record:
+                    try:
+                        cur_st_probe = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=1.0)
+                    except Exception:
+                        pass
+                session_already_active = _is_status_session_active(cur_st_probe)
+                if not session_already_active:
+                    if not boot_mute_applied_in_launch and ns.mute_boot and not ns.mute_until_record and target_pid:
+                        set_process_audio_mute(target_pid, True, snapshot=mute_snapshot)
+                    if ns.mute_until_record and ns.capture_audio and target_pid and mute_snapshot:
+                        pre_unmute_snap = dict(mute_snapshot)
+                        restore_process_audio_mute(mute_snapshot, root_pid=target_pid)
+                        mute_snapshot.clear()
+                        unmuted_for_record = True
+                if ns.capture_audio:
+                    validate_audio_capture_preconditions(
+                        capture_audio=True,
+                        launch_args=launch_cmdline,
+                        no_sound=ns.no_sound,
+                        mute_boot=ns.mute_boot,
+                        mute_until_record=ns.mute_until_record,
+                        target_pid=target_pid,
+                        target_cmdline=resolved_target_cmdline,
+                        audio_mode=ns.audio_mode,
+                        pacing=ns.pacing,
+                        allow_session_mute=ns.allow_session_mute,
+                    )
+
+                out_abs = str(Path(ns.output).resolve())
+                start_Floor_ns = time.time_ns() - 500_000_000
+                eff_qp = ns.cq if ns.cq is not None else ns.qp
+                req: dict[str, Any] = {
+                    "op": "start",
+                    "request_id": uuid.uuid4().hex,
+                    "output_path": out_abs,
+                    "fps": ns.fps,
+                    "codec": ns.codec,
+                    "chroma": ns.chroma,
+                    "quality_mode": ns.quality_mode,
+                    "encoder": ns.encoder,
+                    "zero_copy": not ns.no_zero_copy,
+                    "split_strips": ns.split_strips,
+                    "pacing": ns.pacing,
+                    "duration_sec": ns.duration,
+                    "max_frames": ns.max_frames,
+                    "skip_initial_frames": ns.skip_initial,
+                    "trigger_on_motion": ns.trigger_on_motion,
+                    "stop_on_idle_frames": ns.stop_on_idle,
+                    "downscale_factor": ns.downscale,
+                    "qp": eff_qp,
+                    "faststart": ns.faststart,
+                    "window_mode": ns.window_mode,
+                    "restore_window_on_stop": ns.restore_window,
+                    "capture_audio": ns.capture_audio,
+                    "low_vram": ns.low_vram,
+                    "allow_10bit": not ns.no_10bit,
+                    "preserve_hdr10": ns.preserve_hdr10,
+                }
+                if ns.source_color_space and ns.source_color_space != "auto":
+                    req["source_color_space"] = ns.source_color_space
+                if ns.preset:
+                    req["preset"] = ns.preset
+                if ns.rc:
+                    req["rc"] = ns.rc
+                if ns.bitrate_kbps > 0:
+                    req["bitrate_kbps"] = ns.bitrate_kbps
+                if ns.maxrate_kbps > 0:
+                    req["maxrate_kbps"] = ns.maxrate_kbps
+                if ns.multipass:
+                    req["multipass"] = ns.multipass
+                if ns.bframes >= 0:
+                    req["bframes"] = ns.bframes
+                if ns.spatial_aq is not None:
+                    req["spatial_aq"] = ns.spatial_aq
+                if ns.temporal_aq is not None:
+                    req["temporal_aq"] = ns.temporal_aq
+                if ns.audio_wav:
+                    req["audio_wav_path"] = str(Path(ns.audio_wav).resolve())
+                if ns.capture_audio:
+                    req["audio_mode"] = ns.audio_mode
+                    if ns.audio_max_tier:
+                        req["audio_max_tier"] = ns.audio_max_tier
+                    req["audio_delivery"] = ns.audio_delivery
+                    if ns.audio_codec:
+                        req["audio_codec"] = ns.audio_codec
+                    req["audio_mix_policy"] = ns.audio_mix_policy
+                    if ns.audio_mix_rate > 0:
+                        req["audio_mix_sample_rate"] = ns.audio_mix_rate
+                    if ns.audio_mix_channels > 0:
+                        req["audio_mix_channels"] = ns.audio_mix_channels
+                    req["audio_suppress_speakers"] = not ns.no_suppress_speakers
+                    if ns.allow_video_only_on_audio_unavailable:
+                        req["allow_video_only_on_audio_unavailable"] = True
+                    if ns.allow_session_mute:
+                        req["allow_session_mute"] = True
+                    if ns.allow_unverified_audio_mux:
+                        req["allow_unverified_audio_mux"] = True
+
+                engine_opts: dict[str, Any] = json.loads(ns.engine_opts_json) if ns.engine_opts_json else {}
+                if ns.clear_camera_fade:
+                    if ns.clear_camera_fade == "true":
+                        engine_opts["clear_camera_fade"] = True
+                    elif ns.clear_camera_fade == "false":
+                        engine_opts["clear_camera_fade"] = False
+                    else:
+                        engine_opts["clear_camera_fade"] = ns.clear_camera_fade
+                if engine_opts:
+                    req["engine_capture_options"] = engine_opts
+                if ns.camera_ctl_json:
+                    req["camera_ctl"] = json.loads(ns.camera_ctl_json)
+                if ns.sequence_ranges_json:
+                    req["sequence_playback_ranges"] = json.loads(ns.sequence_ranges_json)
+
+                req_id = req["request_id"]
+                try:
+                    res = pipe_rpc(pipe_name, req, timeout_s=ns.start_timeout)
+                except CaptureError as start_exc:
+                    if getattr(start_exc, "rpc_sent", None) is False:
+                        raise
+                    eff_reconcile_s = _default_start_reconcile_timeout_s(req)
+                    rec_info = reconcile_timed_out_start(
+                        pipe_name,
+                        req_id,
+                        target_pid=target_pid,
+                        reconcile_timeout_s=eff_reconcile_s,
+                    )
+                    if rec_info.get("foreign_active"):
+                        start_rejected_active = True
+                        cap_aud_flag = rec_info.get("capture_audio_active")
+                        if isinstance(cap_aud_flag, bool):
+                            rejected_capture_audio_flag = cap_aud_flag
+                            if cap_aud_flag:
+                                rejected_audio_capture_active = True
+                        if rec_info.get("owned") and rec_info.get("owner_mismatch"):
+                            raise CaptureError(
+                                f"{start_exc} (reconciled request_id={req_id}; late-started session "
+                                f"{rec_info.get('session_id')} already ended before stop and newer session was left untouched)"
+                            ) from start_exc
+                        raise CaptureError(
+                            f"{start_exc} (active session {rec_info.get('session_id')} belongs to another request; left untouched)"
+                        ) from start_exc
+                    if rec_info.get("owned"):
+                        sid_note = rec_info.get("session_id")
+                        if rec_info.get("stopped_orphan"):
+                            raise CaptureError(
+                                f"{start_exc} (reconciled request_id={req_id} and stopped late-started orphan session {sid_note})"
+                            ) from start_exc
+                        if rec_info.get("already_terminated"):
+                            st_end = rec_info.get("status") or {}
+                            end_state = st_end.get("state", "unknown")
+                            end_err = st_end.get("last_error") or ""
+                            extra = f": {end_err}" if end_err else ""
+                            raise CaptureError(
+                                f"{start_exc} (reconciled request_id={req_id}; late-started session {sid_note} already ended in state={end_state}{extra})"
+                            ) from start_exc
+                        raise CaptureError(
+                            f"{start_exc} (reconciled request_id={req_id} on session {sid_note}, but stop recovery could not confirm idle)"
+                        ) from start_exc
+                    raise
+                if not res.get("ok"):
+                    if "capture_audio_active" in res and isinstance(res.get("capture_audio_active"), bool):
+                        rejected_capture_audio_flag = res["capture_audio_active"]
+                        if rejected_capture_audio_flag:
+                            rejected_audio_capture_active = True
+                    err_low = str(res.get("error") or "").lower()
+                    if "still active" in err_low or "already" in err_low or "recording" in err_low:
+                        start_rejected_active = True
+                    if "independent audio recording" in err_low or "video_session_owns_audio" in err_low:
+                        rejected_audio_capture_active = True
+                    print(json.dumps(res, indent=2, ensure_ascii=False), file=sys.stderr)
+                    session_rc = 1
+                else:
+                    owned_sid = res.get("session_id") if isinstance(res.get("session_id"), int) else None
+                    owned_session_needs_abort = True
+                    try:
+                        if res.get("state") == "starting":
+                            sid = res["session_id"]
+                            deadline = time.monotonic() + float(req.get("engine_ack_timeout_ms", 5000)) / 1000 + 2
+                            last_ack_err: Exception | None = None
+                            while res.get("state") == "starting" and time.monotonic() < deadline:
+                                time.sleep(.02)
+                                try:
+                                    res = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=2)
+                                    last_ack_err = None
+                                except CaptureError as ack_exc:
+                                    last_ack_err = ack_exc
+                                    if time.monotonic() >= deadline:
+                                        raise
+                                    continue
+                                if res.get("session_id") != sid:
+                                    raise CaptureError(f"Session {sid} changed while awaiting GameThread acknowledgement")
+                            if res.get("state") not in ("recording", "completed"):
+                                raise CaptureError(
+                                    res.get("last_error")
+                                    or (str(last_ack_err) if last_ack_err else "GameThread acknowledgement deadline expired")
+                                )
+
+                        if ns.mute_until_record and target_pid:
+                            if mute_snapshot:
+                                restore_process_audio_mute(mute_snapshot, root_pid=target_pid)
+                                mute_snapshot.clear()
+                            if mute_loaded_from_disk:
+                                _mute_state_file(target_pid).unlink(missing_ok=True)
+                                mute_loaded_from_disk = False
+                            unmuted_for_record = False
+
+                        if ns.cmd == "start":
+                            if mute_snapshot and target_pid:
+                                _save_mute_snapshot_file(target_pid, mute_snapshot)
+                                keep_mute_for_session = True
+                            print(json.dumps(res, indent=2, ensure_ascii=False))
+                            owned_session_needs_abort = False
+                            session_rc = 0
+                        else:
+                            expected_sid = res.get("session_id")
+                            expected_wall = max(30.0, (ns.duration or (ns.max_frames / max(1.0, ns.fps)) or 10.0) * 15.0)
+                            deadline = time.monotonic() + expected_wall
+                            final_st: dict[str, Any] = {}
+                            while time.monotonic() < deadline:
+                                final_st = pipe_rpc(pipe_name, {"op": "wait", "timeout_ms": 2000}, timeout_s=6.0)
+                                if not final_st.get("recording") and final_st.get("state") in ("completed", "failed", "idle"):
+                                    break
+                            if final_st.get("recording"):
+                                stop_req: dict[str, Any] = {
+                                    "op": "stop",
+                                    "timeout_ms": 30000,
+                                    "expected_request_id": req_id,
+                                }
+                                if isinstance(expected_sid, int) and expected_sid > 0:
+                                    stop_req["expected_session_id"] = expected_sid
+                                final_st = pipe_rpc(pipe_name, stop_req, timeout_s=55.0)
+                            if not final_st.get("recording"):
+                                owned_session_needs_abort = False
+                    except BaseException:
+                        if owned_session_needs_abort:
+                            _stop_owned_session_best_effort(pipe_name, req_id, owned_sid)
+                        raise
+
+                    if ns.cmd == "record":
+                        probe_res = probe_video_file(out_abs)
+                        final_st["ffprobe"] = probe_res
+                        valid, v_err = _verify_completed_session(final_st, expected_sid, out_abs, min_mtime_ns=start_Floor_ns)
+                        if not valid:
+                            final_st["verification_error"] = v_err
+                            print(json.dumps(final_st, indent=2, ensure_ascii=False), file=sys.stderr)
+                            session_rc = 2
+                        else:
+                            aud_ok = True
+                            if ns.capture_audio or final_st.get("session_audio"):
+                                aud_ok, aud_err = _verify_session_audio_deliverables(final_st, out_abs)
+                                if not aud_ok:
+                                    final_st["verification_error"] = aud_err
+                                    print(json.dumps(final_st, indent=2, ensure_ascii=False), file=sys.stderr)
+                                    session_rc = 2
+                                else:
+                                    probe_res = final_st["ffprobe"]
+
+                            if aud_ok:
+                                if ns.contact_sheet:
+                                    final_st["contact_sheet"] = generate_contact_sheet(out_abs, probe_info=probe_res)
+                                print(json.dumps(final_st, indent=2, ensure_ascii=False))
+                                session_rc = 0
+        except Exception as exc:
+            active_exc = exc
+            raise
+        finally:
+            if target_pid and (unmuted_for_record or (not keep_mute_for_session and mute_snapshot)):
+                preserve_existing_snap = False
+                active_audio_capture = (
+                    rejected_audio_capture_active
+                    or (rejected_capture_audio_flag is True)
+                    or _is_status_audio_capturing(initial_st_probe)
+                    or _is_status_audio_capturing(cur_st_probe)
+                )
+                post_status_ok = False
+                post_audio_ok = False
+                post_st: dict[str, Any] | None = None
+                aud_st_now: dict[str, Any] | None = None
+                if mute_loaded_from_disk or unmuted_for_record:
+                    preserve_existing_snap = (
+                        _is_status_session_active(initial_st_probe)
+                        or _is_status_session_active(cur_st_probe)
+                        or start_rejected_active
+                    )
+                    if pipe_name and rejected_capture_audio_flag is None:
+                        try:
+                            post_st = pipe_rpc(pipe_name, {"op": "status"}, timeout_s=1.0)
+                            post_status_ok = isinstance(post_st, dict)
+                            if _is_status_session_active(post_st):
+                                preserve_existing_snap = True
+                            if _is_status_audio_capturing(post_st):
+                                active_audio_capture = True
+                                preserve_existing_snap = True
+                        except Exception:
+                            pass
+                        if not active_audio_capture:
+                            try:
+                                aud_st_now = pipe_rpc(pipe_name, {"op": "audio_status"}, timeout_s=1.0)
+                                post_audio_ok = isinstance(aud_st_now, dict)
+                                if post_audio_ok and aud_st_now.get("active") is True:
+                                    active_audio_capture = True
+                                    preserve_existing_snap = True
+                            except Exception:
+                                pass
+                confirmed_non_audio = (rejected_capture_audio_flag is False) or (
+                    post_status_ok
+                    and not active_audio_capture
+                    and (
+                        (isinstance(post_st, dict) and post_st.get("capture_audio_active") is False)
+                        or (post_audio_ok and isinstance(aud_st_now, dict) and aud_st_now.get("active") is not True)
+                    )
+                )
+                try:
+                    if unmuted_for_record:
+                        if preserve_existing_snap and pre_unmute_snap and not active_audio_capture and confirmed_non_audio:
+                            remute_map = {k: True for k in pre_unmute_snap}
+                            restore_process_audio_mute(remute_map, root_pid=target_pid)
+                        elif not preserve_existing_snap or active_audio_capture:
+                            if mute_loaded_from_disk:
+                                _mute_state_file(target_pid).unlink(missing_ok=True)
+                                mute_loaded_from_disk = False
+                    else:
+                        snap_to_restore = (
+                            {k: v for k, v in mute_snapshot.items() if k not in prior_snap}
+                            if preserve_existing_snap
+                            else mute_snapshot
+                        )
+                        if snap_to_restore:
+                            restore_process_audio_mute(snap_to_restore, root_pid=target_pid)
+                        if not preserve_existing_snap:
+                            mute_snapshot.clear()
+                            if mute_loaded_from_disk:
+                                _mute_state_file(target_pid).unlink(missing_ok=True)
+                                mute_loaded_from_disk = False
+                except CaptureError as r_exc:
+                    snap_to_save = (
+                        (pre_unmute_snap or prior_snap)
+                        if (preserve_existing_snap and not active_audio_capture and confirmed_non_audio)
+                        else mute_snapshot
+                    )
+                    restore_snap_path = str(_save_mute_snapshot_file(target_pid, snap_to_save))
+                    restore_mute_err = str(r_exc)
+                    if active_exc is not None:
+                        raise CaptureError(
+                            f"{active_exc}; ALSO failed to restore WASAPI audio mute (snapshot preserved at {restore_snap_path}): {r_exc}"
+                        ) from active_exc
+
+        if restore_mute_err is not None:
+            snap_note = f" (unrestored snapshot preserved at {restore_snap_path})" if restore_snap_path else ""
+            raise CaptureError(f"Failed to restore WASAPI process audio mute: {restore_mute_err}{snap_note}")
+        if session_rc is not None:
+            return session_rc
+
+        if ns.cmd == "stop":
+            stop_ms = max(100, int(ns.timeout * 1000))
+            st = pipe_rpc(pipe_name, {"op": "stop", "timeout_ms": stop_ms}, timeout_s=max(55.0, ns.timeout + 25.0))
+            if ns.restore_mute and target_pid:
+                snap = _load_mute_snapshot_file(target_pid)
+                if snap:
+                    st["mute_restored"] = restore_process_audio_mute(snap, root_pid=target_pid)
+                    _mute_state_file(target_pid).unlink(missing_ok=True)
+            out_p = st.get("output_path")
+            probe_res = None
+            if out_p:
+                probe_res = probe_video_file(out_p)
+                st["ffprobe"] = probe_res
+            valid, v_err = _verify_completed_session(st, None, out_p)
+            if not valid:
+                st["verification_error"] = v_err
+                print(json.dumps(st, indent=2, ensure_ascii=False), file=sys.stderr)
+                return 2
+            if out_p and st.get("session_audio"):
+                aud_ok, aud_err = _verify_session_audio_deliverables(st, out_p)
+                if not aud_ok:
+                    st["verification_error"] = aud_err
+                    print(json.dumps(st, indent=2, ensure_ascii=False), file=sys.stderr)
+                    return 2
+                probe_res = st["ffprobe"]
+            if out_p and ns.contact_sheet:
+                st["contact_sheet"] = generate_contact_sheet(out_p, probe_info=probe_res)
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+            return 0
+
+        if ns.cmd == "wait":
+            deadline = time.monotonic() + ns.timeout
+            st = {}
+            while time.monotonic() < deadline:
+                st = pipe_rpc(pipe_name, {"op": "wait", "timeout_ms": 2000}, timeout_s=6.0)
+                if not st.get("recording") and st.get("state") in ("completed", "failed", "idle"):
+                    break
+            out_p = st.get("output_path")
+            probe_res = None
+            if out_p and not st.get("recording"):
+                probe_res = probe_video_file(out_p)
+                st["ffprobe"] = probe_res
+            valid, v_err = _verify_completed_session(st, None, out_p)
+            if not valid:
+                st["verification_error"] = v_err
+                print(json.dumps(st, indent=2, ensure_ascii=False), file=sys.stderr)
+                return 2
+            if out_p and st.get("session_audio"):
+                aud_ok, aud_err = _verify_session_audio_deliverables(st, out_p)
+                if not aud_ok:
+                    st["verification_error"] = aud_err
+                    print(json.dumps(st, indent=2, ensure_ascii=False), file=sys.stderr)
+                    return 2
+                probe_res = st["ffprobe"]
+            if out_p and ns.contact_sheet:
+                st["contact_sheet"] = generate_contact_sheet(out_p, probe_info=probe_res)
+            print(json.dumps(st, indent=2, ensure_ascii=False))
+            return 0
+
+    except CaptureError as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

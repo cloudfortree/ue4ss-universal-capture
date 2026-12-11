@@ -1,0 +1,59 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="UECapture Logo">
+  <defs>
+    <linearGradient id="ueBg" x1="16" y1="16" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#19191B"/>
+      <stop offset="55%" stop-color="#0C0C0E"/>
+      <stop offset="100%" stop-color="#050506"/>
+    </linearGradient>
+    <radialGradient id="ueGlow" cx="35%" cy="30%" r="70%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+
+  <!-- Main UE Iconic Matte-Black Tile (crisp contrast on both Light & Dark GitHub themes) -->
+  <rect x="16" y="16" width="212" height="212" rx="46" fill="url(#ueBg)"/>
+  <rect x="16" y="16" width="212" height="212" rx="46" fill="url(#ueGlow)"/>
+  <rect x="16" y="16" width="212" height="212" rx="46" fill="none" stroke="#FFFFFF" stroke-opacity="0.26" stroke-width="2.5"/>
+  <rect x="19" y="19" width="206" height="206" rx="43" fill="none" stroke="#2C2C30" stroke-width="1"/>
+
+  <!-- Subtle Capture Viewfinder Corner Brackets (adapted from UserDefinedCaptureProtocol_64) -->
+  <g fill="#FFFFFF" fill-opacity="0.16">
+    <!-- Top-Left -->
+    <path d="M36 46 H50 V42 H32 V60 H36 Z"/>
+    <!-- Bottom-Left -->
+    <path d="M36 198 V184 H32 V202 H50 V198 Z"/>
+    <!-- Bottom-Right -->
+    <path d="M208 198 H194 V202 H212 V184 H208 Z"/>
+  </g>
+
+  <!-- Exported Unreal Engine Emblem (UnrealLogo.svg, 39x39 viewBox -> scaled 3.9x) -->
+  <g transform="translate(42, 50) scale(3.9)" fill="#FFFFFF">
+    <path d="M19.5006 0C8.7303 0 0 8.73058 0 19.5C0 30.2694 8.7303 39 19.5006 39C30.2697 39 39 30.2694 39 19.5C39 8.73058 30.2697 0 19.5006 0ZM19.5006 38.1369C9.20714 38.1369 0.862819 29.7926 0.862819 19.5C0.862819 9.20624 9.20714 0.863078 19.5006 0.863078C29.7929 0.863078 38.1372 9.20624 38.1372 19.5C38.1372 29.7926 29.7929 38.1369 19.5006 38.1369Z"/>
+    <path d="M31.0884 22.2227C30.7496 23.7689 29.3052 28.0056 24.5705 30.2717L22.5739 28.0535L19.2209 31.3946C17.281 31.4041 12.9297 30.6555 9.88172 26.5061C9.88172 26.5061 10.5183 26.6651 10.9692 26.6735C11.4973 26.6831 12.0712 26.4906 12.0712 25.6092V16.9157C12.1279 16.1935 11.4274 15.2177 10.2555 15.4832C8.75924 15.8228 7.60179 19.525 7.60179 19.525C7.60661 15.0646 9.93598 12.0189 11.7095 10.505C13.9244 8.61325 16.0801 7.98785 17.7331 7.72955C16.1006 8.65272 15.1819 10.1594 15.1819 11.421C15.1819 13.4491 16.4165 13.2087 16.7818 12.9098V24.6418C16.7818 24.6418 16.8541 24.8308 17.0254 25.0556C17.2713 25.3796 17.7222 25.7755 18.4529 25.7755C19.6899 25.7755 21.2934 24.3764 21.2934 24.3764V14.8769C21.2934 13.9107 20.558 12.7436 19.8237 12.343C19.8237 12.343 21.1849 12.1002 22.2375 12.9014C22.4654 12.6276 22.6788 12.398 22.8656 12.215C25.3132 9.82939 27.622 9.15376 29.5451 8.81056H29.5475C29.5475 8.81056 26.0474 11.5358 26.0474 15.1914C26.0474 17.9106 26.1186 24.5426 26.1186 24.5426C27.4159 25.7874 29.345 23.9925 31.0884 22.2227Z"/>
+  </g>
+
+  <!-- Top-Right Photo Camera Badge (UserDefinedCaptureProtocol_64.svg, Iconic Monochrome Contrast) -->
+  <g>
+    <!-- Knockout dark halo separating the camera disc from both the UE ring and light/dark page backgrounds -->
+    <circle cx="196" cy="60" r="49" fill="#0A0A0A" stroke="#FFFFFF" stroke-opacity="0.28" stroke-width="1.8"/>
+    <circle cx="196" cy="60" r="42.5" fill="#FFFFFF"/>
+
+    <!-- Exported Photo Camera Geometry -->
+    <g transform="translate(196, 60) scale(1.22) translate(-32.2, -31.5)">
+      <!-- Viewfinder Prism Hump -->
+      <path fill="#0A0A0A" d="M39.6,22.2H24.8c-0.9,0-1.5-1.3-1.1-2.3l1.9-4.9c0.2-0.5,0.6-0.9,1.1-0.9h11c0.5,0,0.9,0.3,1.1,0.9l1.9,4.9C41.1,20.9,40.5,22.2,39.6,22.2z"/>
+      <!-- Camera Body -->
+      <path fill="#0A0A0A" d="M49.8,19.4H14.6c-2.5,0-4.4,1.9-4.4,4.4V43c0,2.8,1.9,4.7,4.4,4.7h34.8c2.5,0,4.4-1.9,4.4-4.4V23.8C54.2,21.3,52.3,19.4,49.8,19.4z"/>
+      <!-- Flash Cutout -->
+      <circle cx="16.6" cy="25.8" r="2.8" fill="#FFFFFF"/>
+      <!-- Lens Outer Cutout -->
+      <circle cx="33.7" cy="33.3" r="11.0" fill="#FFFFFF"/>
+      <!-- Lens Barrel Ring -->
+      <path fill="#0A0A0A" d="M33.7,26.8c3.6,0,6.6,3,6.6,6.6s-3,6.6-6.6,6.6s-6.6-3-6.6-6.6S30.1,26.8,33.7,26.8 M33.7,24.6c-4.8,0-8.8,3.9-8.8,8.8s3.9,8.8,8.8,8.8s8.8-3.9,8.8-8.8S38.5,24.6,33.7,24.6z"/>
+      <!-- Lens Aperture Pupil & Specular Glint -->
+      <circle cx="33.7" cy="33.4" r="3.8" fill="#0A0A0A"/>
+      <circle cx="31.9" cy="31.6" r="1.3" fill="#FFFFFF"/>
+    </g>
+  </g>
+</svg>

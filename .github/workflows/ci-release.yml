@@ -1,0 +1,172 @@
+name: UECapture CI
+
+on:
+  workflow_dispatch:
+  # Automatic push/PR triggers paused until explicitly enabled:
+  # push:
+  #   branches: [ main ]
+  #   tags: [ 'v*' ]
+  # pull_request:
+  #   branches: [ main ]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build-and-verify:
+    runs-on: windows-2022
+    steps:
+      - name: Checkout ue4ss-universal-capture
+        uses: actions/checkout@v7
+
+      - name: Install FFmpeg GPL (ffmpeg + ffprobe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-gpl.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "ffmpeg-win64-gpl"
+          $url = "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip"
+          for ($attempt = 1; $attempt -le 3; $attempt++) {
+              try {
+                  Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+                  break
+              } catch {
+                  if ($attempt -eq 3) { throw }
+                  Start-Sleep -Seconds (3 * $attempt)
+              }
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $ffmpeg = Get-ChildItem -Path $extractDir -Recurse -File -Filter "ffmpeg.exe" | Select-Object -First 1
+          $ffprobe = Get-ChildItem -Path $extractDir -Recurse -File -Filter "ffprobe.exe" | Select-Object -First 1
+          if (-not $ffmpeg -or -not $ffprobe) {
+              throw "ffmpeg.exe or ffprobe.exe missing after extracting $url"
+          }
+          $binDir = $ffmpeg.DirectoryName
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          & $ffmpeg.FullName -version | Select-Object -First 2
+
+      - name: Cross-check all upstream RE-UE4SS headers & verify official UE4SS.dll binaries
+        shell: python
+        run: |
+          import hashlib, json, pathlib, re, time, urllib.request, zipfile
+
+          cfg = json.loads(pathlib.Path("adapters/ue4ss_targets.json").read_text("utf-8"))
+          families = cfg["abi_families"]
+          assert len(families) == 1 and families[0]["cmake_profile"] == "ue4ss_v3_msvc143_md", (
+              f"Expected single universal profile ue4ss_v3_msvc143_md, got {[f['cmake_profile'] for f in families]}"
+          )
+          fam = families[0]
+          out_root = pathlib.Path("build/ci_upstream_ue4ss")
+          out_root.mkdir(parents=True, exist_ok=True)
+          require_specs = []
+
+          def fetch_bytes(url: str) -> bytes:
+              for attempt in range(1, 4):
+                  try:
+                      req = urllib.request.Request(url, headers={"User-Agent": "UECapture-CI/1.0"})
+                      with urllib.request.urlopen(req, timeout=60) as resp:
+                          return resp.read()
+                  except Exception:
+                      if attempt == 3:
+                          raise
+                      time.sleep(3 * attempt)
+              raise RuntimeError(f"Unreachable fetch failure: {url}")
+
+          for ref in fam["verified_upstream_refs"]:
+              name = ref["name"]
+              commit = ref["commit"]
+              expect_sha = ref["release_zip_sha256"].lower()
+              expect_slots = int(ref["expected_vtable_slots"])
+              expect_lvl = int(ref["expected_bridge_level"])
+              expect_reg = bool(ref["has_register_on_unreal_init"])
+              assert re.fullmatch(r"[0-9a-f]{40}", commit), f"Commit must be full 40-char SHA: {commit}"
+              assert re.fullmatch(r"[0-9a-f]{64}", expect_sha), f"release_zip_sha256 must be 64-char hex: {expect_sha}"
+
+              hdr_url = f"https://raw.githubusercontent.com/{ref['repo']}/{commit}/UE4SS/include/Mod/CppUserModBase.hpp"
+              mod_hdr = fetch_bytes(hdr_url).decode("utf-8", errors="replace")
+              virtuals = re.findall(r"\bvirtual\b[^;\{]+", mod_hdr)
+              assert len(virtuals) == expect_slots, f"[{name}] virtual slot count mismatch: {len(virtuals)} != {expect_slots}"
+              assert "~CppUserModBase" in virtuals[0], f"[{name}] Slot 0 drifted: {virtuals[0]}"
+              assert "on_update" in virtuals[1], f"[{name}] Slot 1 drifted: {virtuals[1]}"
+              assert "on_unreal_init" in virtuals[2], f"[{name}] Slot 2 drifted: {virtuals[2]}"
+              has_reg = "register_on_unreal_init" in mod_hdr
+              assert has_reg == expect_reg, f"[{name}] register_on_unreal_init mismatch: header={has_reg}, matrix={expect_reg}"
+
+              ref_dir = out_root / name
+              ref_dir.mkdir(parents=True, exist_ok=True)
+              zip_bytes = fetch_bytes(ref["release_zip_url"])
+              actual_sha = hashlib.sha256(zip_bytes).hexdigest().lower()
+              assert actual_sha == expect_sha, f"[{name}] UE4SS zip SHA-256 mismatch: expected={expect_sha} actual={actual_sha}"
+              zip_path = ref_dir / "ue4ss_release.zip"
+              zip_path.write_bytes(zip_bytes)
+              dll_out = ref_dir / "UE4SS.dll"
+              with zipfile.ZipFile(zip_path, "r") as zf:
+                  dll_members = [m for m in zf.namelist() if pathlib.PurePosixPath(m).name.lower() == "ue4ss.dll"]
+                  assert dll_members, f"[{name}] UE4SS.dll not found inside {ref['release_zip_url']}"
+                  dll_out.write_bytes(zf.read(dll_members[0]))
+              zip_path.unlink(missing_ok=True)
+              require_specs.append(f"{dll_out}:{expect_lvl}:{expect_slots}")
+              print(f"[{name}] Header ({expect_slots} slots, reg_init={expect_reg}) & official UE4SS.dll ({actual_sha[:12]}...) VERIFIED.")
+
+          (out_root / "require_args.json").write_text(json.dumps(require_specs, indent=2), encoding="utf-8")
+
+      - name: Build Release pure C++ UE4SS Mod (/MD, /W4 /WX, profile=ue4ss_v3_msvc143_md)
+        shell: pwsh
+        run: |
+          .\build.ps1 -Config Release -AbiProfile ue4ss_v3_msvc143_md
+
+      - name: Verify PE imports, exports, VEX/EVEX isolation & all 5 official UE4SS.dll ABIs
+        shell: pwsh
+        run: |
+          $specs = Get-Content -Raw "build\ci_upstream_ue4ss\require_args.json" | ConvertFrom-Json
+          $argsList = @("-X", "utf8", ".\tests\verify_pe_and_abi.py", "--expect-profile", "ue4ss_v3_msvc143_md", "--skip-local-refs")
+          foreach ($s in $specs) {
+              $argsList += @("--require-ue4ss", $s)
+          }
+          & python @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Start Windows Audio services for WASAPI Process Loopback tests
+        shell: pwsh
+        run: |
+          Set-Service -Name AudioEndpointBuilder -StartupType Manual
+          Start-Service -Name AudioEndpointBuilder
+          Set-Service -Name Audiosrv -StartupType Manual
+          Start-Service -Name Audiosrv
+          Get-Service AudioEndpointBuilder, Audiosrv | Format-Table -AutoSize
+
+      - name: Run C++ GameThread, Reflection, ABI Gate & Deterministic Audio Suites
+        shell: pwsh
+        run: |
+          .\build\bin\verify_game_thread_cpp.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build\bin\verify_deterministic_audio_cpp.exe .\Mods\UECapture\dlls\main.dll .\build\ci_det_audio
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run Layer-1 Host Controller & Named Pipe Control Suites
+        shell: pwsh
+        run: |
+          python -X utf8 .\tests\verify_host_layer1.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -X utf8 .\tests\verify_capture_control.py build\ci_control
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package universal UECapture pure C++ release artifact
+        shell: pwsh
+        run: |
+          $stage = "build\package_ue4ss_v3_msvc143_md"
+          New-Item -ItemType Directory -Force -Path "$stage\Mods\UECapture\dlls" | Out-Null
+          Copy-Item -Force "Mods\UECapture\dlls\main.dll" "$stage\Mods\UECapture\dlls\main.dll"
+          Copy-Item -Force "Mods\UECapture\enabled.txt" "$stage\Mods\UECapture\enabled.txt"
+          Copy-Item -Force "deploy.ps1" "$stage\deploy.ps1"
+          Copy-Item -Force "adapters\ue4ss_targets.json" "$stage\ue4ss_targets.json"
+          $hash = (Get-FileHash -Algorithm SHA256 "$stage\Mods\UECapture\dlls\main.dll").Hash
+          "$hash  Mods/UECapture/dlls/main.dll" | Set-Content -Encoding UTF8 "$stage\SHA256SUMS.txt"
+
+      - name: Upload CI build artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: UECapture-ue4ss_v3_msvc143_md
+          path: build/package_ue4ss_v3_msvc143_md
+          retention-days: 30
