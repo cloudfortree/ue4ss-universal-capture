@@ -156,13 +156,21 @@ jobs:
         shell: pwsh
         run: |
           $stage = "build\package_ue4ss_v3_msvc143_md"
-          New-Item -ItemType Directory -Force -Path "$stage\Mods\UECapture\dlls" | Out-Null
+          New-Item -ItemType Directory -Force -Path "$stage\Mods\UECapture\dlls", "$stage\host" | Out-Null
           Copy-Item -Force "Mods\UECapture\dlls\main.dll" "$stage\Mods\UECapture\dlls\main.dll"
           Copy-Item -Force "Mods\UECapture\enabled.txt" "$stage\Mods\UECapture\enabled.txt"
           Copy-Item -Force "deploy.ps1" "$stage\deploy.ps1"
+          Copy-Item -Force "host\uecap_agent.py" "$stage\host\uecap_agent.py"
           Copy-Item -Force "adapters\ue4ss_targets.json" "$stage\ue4ss_targets.json"
+          Copy-Item -Force "LICENSE" "$stage\LICENSE"
+          Copy-Item -Force "README.md" "$stage\README.md"
+          Copy-Item -Force "README.zh-CN.md" "$stage\README.zh-CN.md"
           $hash = (Get-FileHash -Algorithm SHA256 "$stage\Mods\UECapture\dlls\main.dll").Hash
-          "$hash  Mods/UECapture/dlls/main.dll" | Set-Content -Encoding UTF8 "$stage\SHA256SUMS.txt"
+          $commit = (git rev-parse HEAD).Trim()
+          @(
+            "$hash  Mods/UECapture/dlls/main.dll"
+            "# Source commit: $commit"
+          ) | Set-Content -Encoding UTF8 "$stage\SHA256SUMS.txt"
 
       - name: Upload CI build artifact
         uses: actions/upload-artifact@v7

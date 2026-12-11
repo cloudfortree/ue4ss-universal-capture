@@ -4,8 +4,9 @@ __pycache__/
 .vs/
 .vscode/
 
-# Runtime Named Pipe / inline scratch state
+# Runtime Named Pipe / inline scratch state & default README capture output
 /capture/
+/captures/
 /Mods/UECapture/capture/
 
 # CMake / Ninja build outputs & local verification logs

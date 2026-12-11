@@ -1249,7 +1249,7 @@ def _default_rpc_timeout_s(payload: dict[str, Any]) -> float:
     op_name = payload.get("op")
     if op_name == "start":
         # Cold 4K D3D12 NVENC Zero-Copy + shader PSO init + first ffmpeg.exe spawn under heavy GPU/CPU load
-        # can exceed 15s (live defect D-04); keep >= 60s default and >= 45s headroom above engine_ack_timeout_ms.
+        # can exceed 15s; keep >= 60s default and >= 45s headroom above engine_ack_timeout_ms.
         ack_ms = float(payload.get("engine_ack_timeout_ms", 5000) or 5000)
         aud_ms = float(payload.get("audio_step_progress_timeout_ms", 0) or 0)
         return max(DEFAULT_START_RPC_TIMEOUT_S, (ack_ms + aud_ms) / 1000.0 + 45.0)

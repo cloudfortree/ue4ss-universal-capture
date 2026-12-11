@@ -4,7 +4,7 @@
 
 # UECapture
 
-**Universal Pure-C++ RE-UE4SS Mod for Deterministic Video & Sample-Exact Audio Capture in Unreal Engine (`UE 4.07 – 5.8+`)**
+**Universal Pure-C++ RE-UE4SS Mod for Deterministic Video & Sample-Exact Audio Capture in Unreal Engine (RE-UE4SS Target: `UE 4.7 – 5.8`)**
 
 <p>
   <a href="README.md"><strong>English</strong></a> &nbsp;|&nbsp;
@@ -14,7 +14,7 @@
 <p>
   <img src="https://img.shields.io/badge/License-GPL--3.0-111111?style=flat-square&logo=gnu&logoColor=white" alt="GPL-3.0 License" />
   <img src="https://img.shields.io/badge/Platform-Windows%20x64-111111?style=flat-square" alt="Windows x64" />
-  <img src="https://img.shields.io/badge/Engine-UE%204.07%20--%205.8%2B-111111?style=flat-square&logo=unrealengine&logoColor=white" alt="Unreal Engine 4.07 - 5.8+" />
+  <img src="https://img.shields.io/badge/Engine-UE%204.7%20--%205.8-111111?style=flat-square&logo=unrealengine&logoColor=white" alt="Unreal Engine 4.7 - 5.8" />
   <img src="https://img.shields.io/badge/Loader-RE--UE4SS%20%2F%20Proxy%20DLL-111111?style=flat-square" alt="RE-UE4SS or Proxy DLL Loader" />
   <img src="https://img.shields.io/badge/Graphics-D3D12%20%2F%20D3D11%20Zero--Copy-111111?style=flat-square" alt="D3D12 / D3D11 Zero-Copy" />
 </p>
@@ -24,11 +24,14 @@
 ---
 
 > [!IMPORTANT]
-> **In-Process Mod / DLL Loader Required**: **UECapture is an in-process pure C++ DLL (`Mods/UECapture/dlls/main.dll`)**, not a standalone desktop `.exe` recorder. It is **best loaded into the target Unreal Engine game via [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS)** (a **16-slot UE4SS v3 dev/experimental or v4.0+ build** is recommended for full `Level 2` slow-render, camera, and Sequencer control; official 10-slot UE4SS `v3.0.1` loads in `Level 1` SwapChain-only mode), **or via another custom plugin / proxy DLL with equivalent in-process loading capability** (since `main.dll` has no static `UE4SS.dll` import dependency and exports standalone C entry points `uecap_initialize` / `uecap_shutdown` / `uecap_command_json` / `uecap_notify_game_tick`). Once loaded, drive captures with `host/uecap_agent.py` or Named Pipe JSON RPC.
+> **In-Process Mod / DLL Loader Required**: **UECapture is an in-process pure C++ DLL (`Mods/UECapture/dlls/main.dll`)**, not a standalone desktop `.exe` recorder.
+> - **Recommended (`Level 2`, full features)**: Load into the target Unreal Engine game via a **16-slot [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v3 dev/experimental or v4.0+ build** that passes reflection symbol and callback registration checks — this enables built-in GameThread slow-render/fast-render lockstep (`engine_capture_options`), Camera (`camera_ctl`), and Sequencer (`sequence_ctl`) reflection.
+> - **Compatible fallback (`Level 1`, video/audio capture)**: Official 10-slot RE-UE4SS `v3.0.1` (or 16-slot builds missing required reflection symbols) loads in `Level 1` mode for DXGI SwapChain video & audio capture without GameThread reflection.
+> - **Standalone C API via custom plugin / proxy DLL (`bridge_level = 0`)**: Because `main.dll` has no static `UE4SS.dll` import coupling, another custom x64 plugin or proxy DLL with equivalent in-process loading capability can load it directly for **standalone DXGI SwapChain video/audio capture & RPC** (see [Custom Loader / Proxy DLL C API](#option-c--standalone-c-api-via-custom-plugin--proxy-dll-bridge_level--0); note that standalone C loading does **not** attach the built-in UE4SS `Level 2` reflection bridge).
 
-> **Capture native 4K (or higher) max-quality, arbitrary-FPS Unreal Engine footage even on a laptop or mid-range GPU — as long as your VRAM fits the scene — or accelerate lightweight batch captures at 3×–4× real-time speed.**
+> **Capture native 4K (or higher) high-quality Unreal Engine footage at target framerates from `1` to `240 FPS` even on a laptop or mid-range GPU — as long as VRAM fits the scene — or accelerate lightweight batch captures above real-time speed.**
 
-Unlike external screen recorders that passively sample whatever your GPU can render in real time, **UECapture** runs in-process inside UE4/UE5 games (typically via RE-UE4SS, or an equivalent custom loader / proxy DLL) to lock `1 GameThread Tick = 1 RHI Present = Exact Virtual Audio Samples`, turning shipped games into deterministic, offline-grade capture pipelines without source code or debug symbols.
+Unlike external screen recorders that passively sample wall-clock frames at whatever speed your GPU runs in real time, **UECapture** runs inside the UE4/UE5 process to bind fixed-step simulation (`FixedFrameRate`), RHI presentation (`--pacing game_tick`), and deterministic virtual audio (`virtual_wasapi`) when running on a `Level 2` RE-UE4SS host — turning shipped games into controllable capture pipelines without game source code or `.pdb` symbols.
 
 ---
 
@@ -49,18 +52,18 @@ Unlike external screen recorders that passively sample whatever your GPU can ren
 ## Quick Start & Installation (RE-UE4SS / Custom Loader)
 
 ### 1. Prerequisites
-- **OS**: Windows 10/11 x64 (`Build 20348+` recommended for `Tier 3` Process-Tree Loopback)
+- **OS**: Windows 10/11 x64 (**Windows 11 or Windows Server 2022 `Build 20348+`** is required for `Tier 3` WASAPI Process-Tree Loopback; standard Windows 10 22H2 is `Build 19045`).
 - **In-Process Loader (RE-UE4SS Recommended, or Custom Plugin / Proxy DLL)**:
-  - **Recommended (`Level 2`, full features)**: Install a 16-slot [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v3 dev/experimental or **v4.0+** build into the target game — enables GameThread slow-render/fast-render lockstep, CVar control, HUD/fade toggles, Camera, and Sequencer reflection.
-  - **Compatible fallback (`Level 1`, video/audio capture)**: Official 10-slot RE-UE4SS `v3.0.1` loads in `Level 1` mode (DXGI SwapChain video & audio capture without GameThread reflection).
-  - **Alternative custom loader / proxy DLL**: Because `Mods/UECapture/dlls/main.dll` has no static `UE4SS.dll` import coupling, any custom in-process plugin or proxy DLL with equivalent loading capability can `LoadLibraryW` it and call `uecap_initialize` / `uecap_command_json` / `uecap_shutdown` (and optionally `uecap_notify_game_tick` if driving engine ticks externally).
-- **Python**: Python `3.10+` (for `host/uecap_agent.py` CLI and `deploy.ps1` offline PE ABI preflight)
-- **FFmpeg**: `ffmpeg.exe` and `ffprobe.exe` on `PATH` (or set `UECAP_FFMPEG_PATH` pointing to `ffmpeg.exe`) — used for audio muxing, non-NVENC fallback encoding, and output verification
-- **GPU**: NVIDIA GPU with NVENC API 12.2+ for In-VRAM Zero-Copy (AMD/Intel/older drivers automatically fall back to AMF / QSV / Media Foundation / CPU)
+  - **Recommended (`Level 2` built-in reflection)**: Install a 16-slot [RE-UE4SS](https://github.com/UE4SS-RE/RE-UE4SS) v3 dev/experimental or **v4.0+** build (upstream RE-UE4SS v4.0.0 targets `UE 4.7 – 5.8`). Always verify live `bridge_level` (`2`) and `capture_ready` (`true`) via `status`, since a 16-slot build missing required reflection exports still drops to `Level 1`.
+  - **Compatible fallback (`Level 1`)**: Official 10-slot RE-UE4SS `v3.0.1` loads in `Level 1` (SwapChain video/audio capture without GameThread reflection).
+  - **Standalone C API (`bridge_level = 0`)**: See Option C below for custom x64 plugins / proxy DLLs.
+- **Python (x64)**: **64-bit (x64) Python `3.10+`** (required by `deploy.ps1` to load 64-bit `main.dll` for offline PE ABI preflight, and used by `host/uecap_agent.py`).
+- **FFmpeg (Visible to the Game Process)**: `ffmpeg.exe` and `ffprobe.exe` must be discoverable on the **system/game-process `PATH`** (or via `UECAP_FFMPEG_PATH` pointing to `ffmpeg.exe`). Note that **even NVIDIA Zero-Copy capture spawns `ffmpeg.exe` for container muxing**, so when attaching to an already-running game, make sure FFmpeg is in that game process's environment.
+- **GPU & Runtime**: MSVC x64 `/MD` runtime (`vcruntime140.dll` / `msvcp140.dll`). NVIDIA **NVENC API `13.0+`** driver & GPU (plus device/codec/shared-resource support and sufficient DXGI VRAM budget) are required for In-VRAM Zero-Copy; otherwise UECapture falls back through vendor-sorted FFmpeg hardware encoders (`nvenc` / `amf` / `qsv` / `mf`) and `libx264`.
 
-### 2. Deploy UECapture into Your Game's UE4SS Folder
+### 2. Deploy UECapture into Your Game
 
-#### Option A — 1-Command Transactional Deployment (Recommended)
+#### Option A — 1-Command Transactional Deployment for RE-UE4SS (Recommended)
 Run `deploy.ps1` pointing to either your game's root folder or its `ue4ss` directory:
 
 ```powershell
@@ -69,11 +72,11 @@ powershell -ExecutionPolicy Bypass -File .\deploy.ps1 -GameOrUe4ssDir "C:\Games\
 
 What `deploy.ps1` does automatically:
 1. Locates the game's `Binaries\Win64\ue4ss` (or flat `Binaries\Win64`) UE4SS installation.
-2. Runs a **read-only offline PE ABI preflight** against the target `UE4SS.dll` (`uecap_verify_ue4ss_pe_abi`), reporting whether the host runs in `Level 2` (16-slot) or `Level 1` (10-slot) and refusing incompatible `UE4SS.dll` binaries unless `-Force` is specified.
+2. When a target `UE4SS.dll` is present, runs a **read-only offline PE ABI preflight** via x64 Python (`uecap_verify_ue4ss_pe_abi`), reporting `Level 2` vs `Level 1` and refusing incompatible `UE4SS.dll` binaries unless `-Force` is specified (`-Force` only bypasses this preflight, never filesystem transaction safety checks).
 3. Atomically copies `Mods\UECapture\dlls\main.dll` and `Mods\UECapture\enabled.txt` with rollback-safe backup.
 
-#### Option B — Manual UE4SS Mod Placement
-Copy the `Mods\UECapture\` folder from this repository into your game's UE4SS `Mods\` directory so the layout looks like:
+#### Option B — Manual RE-UE4SS Mod Placement
+Copy `Mods\UECapture\` into your game's UE4SS `Mods\` directory:
 
 ```text
 <GameRoot>\<Project>\Binaries\Win64\ue4ss\Mods\UECapture\
@@ -83,7 +86,14 @@ Copy the `Mods\UECapture\` folder from this repository into your game's UE4SS `M
 ```
 *(For flat UE4SS installs where `UE4SS.dll` sits directly in `Binaries\Win64\`, place `UECapture\` under `Binaries\Win64\Mods\`.)*
 
-### 3. Verify Mod Loading
+#### Option C — Standalone C API via Custom Plugin / Proxy DLL (`bridge_level = 0`)
+Because `Mods/UECapture/dlls/main.dll` has zero static `UE4SS.dll` import dependency, an external x64 loader or proxy DLL can load it directly for **standalone DXGI SwapChain capture, audio capture, and Named Pipe RPC** (without built-in UE4SS `Level 2` reflection):
+- Load `main.dll` inside the target x64 game process and call `uecap_initialize()` **only after leaving `DllMain`** (initialization spawns and waits on worker/probe threads, and the module pins itself for the process lifetime).
+- Verify `uecap_initialize()` returns success and poll `status` until `capture_ready == true`.
+- See [native/ue_capture_api.h](native/ue_capture_api.h) for the exact C signatures (`uecap_initialize`, `uecap_shutdown`, `uecap_command_json`, `uecap_notify_game_tick`): call `uecap_shutdown()` on a control thread before teardown, and check `uecap_command_json()`'s returned full response byte length against your buffer size to detect truncation.
+- Note: `uecap_notify_game_tick()` only signals tick cadence/sync; it does **not** wire UE4SS reflection objects, so `engine_capture_options`, `camera_ctl`, and `sequence_ctl` require an active UE4SS **`Level 2`** host.
+
+### 3. Verify Loading
 Launch your game normally (with RE-UE4SS or your custom loader active), then run:
 
 ```powershell
@@ -91,7 +101,7 @@ python -X utf8 .\host\uecap_agent.py doctor
 python -X utf8 .\host\uecap_agent.py status
 ```
 
-If loaded cleanly, `status` returns live JSON showing `bridge_level` (`2` or `1`), active D3D12/D3D11 SwapChain resolution/format, and GPU capabilities.
+Confirm `"capture_ready": true` and check `"bridge_level"` (`2` for full GameThread/director features, `1` for UE4SS SwapChain-only, `0` for standalone C API).
 
 ---
 
@@ -101,30 +111,35 @@ If loaded cleanly, `status` returns live JSON showing `bridge_level` (`2` or `1`
   <img src="docs/assets/time-dilation-en.svg" width="960" alt="UECapture Deterministic Slow-Render and Fast-Render Time Dilation" />
 </div>
 
-### 1. Deterministic Slow-Render & Fast-Render Time Dilation
-- **Slow-Render (Offline-Grade Quality on Any Sufficient-VRAM GPU)**: Locks Unreal's simulation step (`GEngine->bUseFixedFrameRate` / `FixedFrameRate`) to your exact target framerate (e.g., `60`, `120`, or custom FPS) and enforces `1 GameTick = 1 RHI Present` through a bounded, zero-deadlock `GT ↔ RHI` catch-up gate plus `r.GTSyncType=1`. Even if a laptop GPU or mid-range card renders native 4K Cinematic / Lumen / Path-Traced frames at `5–15 FPS` in real time, the output video is a zero-drop, constant-framerate `60 FPS` or `120 FPS` master — **provided physical GPU VRAM can hold the target resolution and scene buffers**. High-end workstations can likewise push past real-time ceilings (e.g., supersampled 4K120 cinematics).
-- **Fast-Render (Super-Realtime Batch Capture)**: On lightweight scenes, motion-reference datasets, or automated regression previews, set `super_realtime_mult` (up to `6.0×`, e.g., `3.0×` or `4.0×`) with VSync disabled to let the GPU render uncapped (`180–240+ FPS`) while stamping every frame at exact `1/60 s` intervals — finishing a 10-second 60 FPS video in ~`2.5–3.3` wall-clock seconds (video-only mode).
+### 1. Deterministic Slow-Render & Fast-Render Time Dilation (Requires Active UE4SS `Level 2`)
+- **Slow-Render (Offline-Grade Quality on Sufficient-VRAM GPUs)**: Locks Unreal's simulation step (`GEngine->bUseFixedFrameRate` / `FixedFrameRate`) to your target output framerate (`1–240 FPS`, clamped in `capture_manager.cpp`). When capturing with `--pacing game_tick`, UECapture enforces fixed-step CFR output and runs a bounded `GT ↔ RHI` catch-up gate (plus `r.GTSyncType=1` where supported by the engine) while auditing `tick_delta_mismatches`, timeouts, and `dropped_frames` in final telemetry. Even a laptop or mid-range GPU rendering heavy native 4K Lumen or Path-Traced scenes at `5–15 FPS` can record smooth `60 FPS` or `120 FPS` masters — **provided physical GPU VRAM holds the scene buffers and wall-clock wait budgets are sized accordingly** (for very long low-FPS takes, use `start` + polling `wait` because `record` enforces an automatic ~15× target-duration wait budget).
+- **Fast-Render (Super-Realtime Batch Capture)**: On lightweight scenes, motion-reference datasets, or automated previews, set `super_realtime: "on"`, `super_realtime_mult` (up to `6.0×`, e.g., `3.0×`), `vsync: 0`, `max_fps: 0` (and `unfocused_fps_limit: 0` for background runs) with `--pacing game_tick`. When the GPU sustains `180–240` submitted FPS (and no active `MovieSceneSlomoTrack` clamps effective multiplier back to `1.0×`), a 10-second 60 FPS clip takes an estimated ~`2.5–3.3` wall-clock seconds. Fast-render explicitly rejects **deterministic** audio combinations (video-only is recommended so sped-up video does not mismatch wall-clock audio).
 
-### 2. Sample-Exact Lockstep Audio (`virtual_wasapi`) & Honest Tier 1/2/3 Verification
-- Ordinary `slomo` or slow-rendering either drops audio, stretches pitch, or drifts wildly out of sync. UECapture's `virtual_wasapi` engine intercepts `IAudioClient` / `IAudioRenderClient` in-process and drives audio synthesis from a deterministic virtual clock synchronized to each rendered video frame (e.g., exactly `800 samples/frame` at `48 kHz / 60 FPS`).
-- **Honest Verification Tiers**:
-  - **`Tier 1` (`tier1_verified_deterministic`)**: Verified single-stream WASAPI / Unreal `AudioMixerXAudio2` lockstep capture — zero dropped samples, normal pitch, zero cumulative drift across long slow-render takes, eligible for lossless/compressed `.mp4` / `.mkv` muxing (`--audio-delivery mux` or `both`), plus optional live hardware speaker monitoring (`--no-suppress-speakers`).
-  - **`Tier 2` / `Tier 3` (`process_loopback`)**: When a title uses multi-stream middleware (such as Wwise/FMOD recreating streams mid-session) or runs in real-time mode, UECapture transparently reports the actual tier in `<output>.audio.json` and enforces `--audio-max-tier` / `--allow-unverified-audio-mux` rather than misreporting an unverified stream as `Tier 1`.
+### 2. Audio Backends & Honest Tier 1 / 2 / 3 Verification
+- **`virtual_wasapi` Deterministic Clock (`Tier 1` & `Tier 2`)**: Intercepts `IAudioClient` / `IAudioRenderClient` in-process and advances an exact rational sample accumulator per rendered frame (for example, `48 kHz / 60 FPS` advances `800` integer samples/frame).
+  - **`Tier 1` (`tier1_verified_deterministic`)**: Achieved on `--pacing game_tick` with an active `Level 2` bridge, an observed virtualizable WASAPI stream (such as Unreal's `AudioMixerXAudio2`), verified `r.OneFrameThreadLag=0` readback, and per-frame step binding — producing normal-pitch, zero-cumulative-drift audio eligible for `.mp4` / `.mkv` muxing (`--audio-delivery mux` or `both`), with optional live speaker monitoring (`--no-suppress-speakers`).
+  - **`Tier 2` (Unverified Deterministic Candidate)**: Reported by `virtual_wasapi` or a `c_abi_provider` when strict `Tier 1` proof conditions are not all satisfied (e.g., mid-session stream resets or multi-stream middleware). If no active virtualizable render stream is observed, deterministic start can fail cleanly unless `--allow-video-only-on-audio-unavailable` is passed. Mixing multiple tracks into a single audio stream requires `--audio-mix-policy explicit_mix`.
+- **`process_loopback` Wall-Clock Reference (`Tier 3`)**: Selected on realtime audio (`--audio-mode realtime` or `--pacing realtime`) via Windows Process-Tree Loopback (**Windows 11 / Server 2022 `Build 20348+`**). Requires `--allow-unverified-audio-mux` when muxing (`--audio-delivery mux`/`both`).
+- **Audio Deliverables by `--audio-delivery`**:
+  - `wav` (default): keeps standalone `<output>.master.wav` (deterministic) or `<output>.proc_audio.wav` (process loopback) + `<output>.audio.json`.
+  - `mux`: muxes audio into the video container with explicit `--audio-codec` and removes the intermediate `.wav` on success (keeps `<output>.audio.json`).
+  - `both`: keeps both the muxed container and the standalone `.wav` + `<output>.audio.json`.
 
-### 3. Single-Binary Zero-Coupling Pure C++ UE4SS Mod (`UE 4.07 – 5.8+`)
-- One compiled DLL (`Mods/UECapture/dlls/main.dll`) requires **zero** game source code, **zero** `.pdb` symbols, and **zero** static `UE4SS.dll` / `d3d12.dll` / `dxgi.dll` import coupling.
-- Dynamically probes `10..32` `CppUserModBase` vtable slots across RE-UE4SS v3 and v4 builds (`Level 2` on 16-slot hosts; safe automatic `Level 1` on 10-slot `v3.0.1` hosts).
-- AVX2 pixel-packing kernels are compiled into an isolated translation unit behind runtime CPUID checks (`0` leaked VEX/EVEX instructions in non-AVX2 code).
+### 3. Single-Binary Zero-Coupling Pure C++ DLL (`UE 4.7 – 5.8` via RE-UE4SS)
+- One compiled DLL (`Mods/UECapture/dlls/main.dll`) requires zero game source code, zero `.pdb` symbols, and zero static `UE4SS.dll` / `d3d12.dll` / `dxgi.dll` import coupling.
+- Scans `10..32` `CppUserModBase` vtable slots and verifies reflection exports & callback registration at load time (`Level 2` when all checks pass; automatic `Level 1` otherwise).
+- AVX2 pixel-packing kernels are compiled into an isolated translation unit behind runtime CPUID/XGETBV checks (`0` leaked VEX/EVEX instructions outside AVX2 code).
 
-### 4. In-VRAM D3D12/D3D11 NVENC Zero-Copy & Cross-Vendor Encoder Cascade
-- **In-VRAM Zero-Copy (NVIDIA)**: Captures directly from the D3D12/D3D11 SwapChain backbuffer in GPU memory to NVENC (`AV1`, `HEVC 10-bit`, `H.264`, `4:2:0` / `4:4:4`) without CPU readback overhead, with automatic **DLSS Frame Generation (`Streamline`) / FSR3 dual-`DIRECT`-queue** late-attach detection.
-- **True HDR10 vs. 10-Bit SDR Discrimination**: Verifies `IDXGISwapChain3::SetColorSpace1` and Unreal HDR CVars so 10-bit SDR (`R10G10B10A2_UNORM`) titles running on an HDR-enabled Windows desktop are not mis-tagged as dark `BT.2020 PQ` video, while genuine HDR10 (`--preserve-hdr10`) passes through cleanly.
-- **Automatic Cross-Vendor Fallback Cascade**: Seamlessly falls back from in-VRAM NVENC → AMD AMF (`hevc_amf`/`h264_amf`) → Intel QSV → Windows Media Foundation → CPU `libx264`/`libx265` via FFmpeg.
+### 4. D3D12/D3D11 Hardware Encoding & Color-Space Verification
+- **In-VRAM NVENC Zero-Copy (NVIDIA)**: Requires **NVENC API `13.0+`** plus device/codec/shared-resource support and sufficient live DXGI VRAM budget. Keeps raw frames in GPU memory (GPU-side copy/format conversion may still occur) for `AV1`, `HEVC 10-bit`, and `H.264` (`4:2:0` / `4:4:4`).
+- **Vendor-Sorted Readback Fallback**: When Zero-Copy is unavailable or disabled, the readback pipeline probes encoders sorted by active adapter vendor (including FFmpeg NVENC on NVIDIA, AMF on AMD, QSV on Intel, Media Foundation, and software `libx264`).
+- **Dual-Active `DIRECT` Queue Proof (DLSS-G Streamline / FSR3)**: Binds SwapChain presentation queues via creation, `ResizeBuffers`, or live `Present` queue proof; if multi-queue ownership cannot be proven safely, fails honestly with `ambiguous_multi_active_direct_queues` rather than risking unsafe synchronization.
+- **HDR10 vs. 10-Bit SDR Signal Priority**: Resolves source color space in strict priority order: manual `--source-color-space` override → observed `IDXGISwapChain3::SetColorSpace1` → engine HDR CVar probe (when available) → pixel-format default. `--preserve-hdr10` requests ST.2084 PQ (`BT.2020`) preservation when the source is classified as HDR10 and a 10-bit encoder initializes (readback falls back to NV12 SDR if 10-bit encoder init fails).
 
-### 5. Background Non-Intrusive Automation, Director Controls & Crash-Safe LIFO Restore
-- **Background Capture Without Focus Stealing**: `host/uecap_agent.py --launch-mode background` + `--window-mode unocclude_bottom` keeps the game window unoccluded at the bottom of the Z-order without hijacking foreground focus, combined with `t.IdleWhenNotForeground=0` to prevent background frame throttling.
-- **Reversible Camera & Sequencer Director API**: Lock tripods, smooth actor tracking, cubic Hermite keyframe paths, FOV/roll overrides, anti-cut suppression (`disable_camera_cuts`), and LevelSequence `[start, end)` / `on_new_play` range clipping (`camera-ctl` & `sequence-ctl`).
-- **Strict LIFO State Restoration**: Every modified CVar, `r.SetRes` resolution, `FixedFrameRate`, `GlobalTimeDilation`, HUD visibility, camera fade, WASAPI mute state, and Sequencer range is restored in strict Last-In-First-Out order on session stop or `restore-all` (with deferred recovery across map travel).
+### 5. Non-Intrusive Background Automation, Director Controls & Reversible LIFO Restore
+- **Background Launch & Window Guard**: `--launch-mode background` starts the game without activating foreground focus; `--window-mode unocclude_bottom` applies `SW_SHOWNOACTIVATE` + `HWND_BOTTOM` (note that `HWND_BOTTOM` alone does not guarantee an unobstructed window if another maximized foreground window covers it; combine with `t.IdleWhenNotForeground=0` in `Level 2` sessions).
+- **Camera & Sequencer Director API (`Level 2`)**: Supports `tripod` (automatically suppresses camera cuts), `wide`, `fixed`, `follow`, piecewise keyframe interpolation with optional `ease` curves, and `LevelSequence` `[start_frame, end_frame)` clipping (matching via `filter` / `sequence` / `actor_name` / `asset_name`, both on currently playing matched sequences and on future plays when `on_new_play: true`). Session-scoped `--camera-ctl-json` / `--sequence-ranges-json` auto-restore on session end; standalone `camera-ctl` / `sequence-ctl` overrides persist until explicitly restored.
+- **Reversible LIFO Restore**: Session stop and `restore-all` restore EngineGT and Camera/Sequencer overrides in strict LIFO order while the GameThread is active (check `host_restored`, `engine_restore_pending`, and `camseq_restore_failed` in telemetry; `clear_camera_fade: "force_clear"` invokes `StopCameraFade` and restores readable pre-override fields). Window placement and host-saved WASAPI process mute are restored separately via `window-ctl --mode restore` and `mute-process --mode restore`.
 
 ---
 
@@ -140,25 +155,25 @@ If loaded cleanly, `status` returns live JSON showing `bridge_level` (`2` or `1`
 sequenceDiagram
     autonumber
     participant Agent as uecap_agent.py / RPC Client
-    participant Pipe as main.dll (Named Pipe)
+    participant Pipe as main.dll (Message Named Pipe)
     participant GT as GameThread (Level 2 Bridge)
     participant GPU as DXGI Hook & NVENC/FFmpeg
     participant Aud as virtual_wasapi / Loopback
 
-    Agent->>Pipe: {"op":"start", fps, codec, engine_capture_options, capture_audio}
+    Agent->>Pipe: {"op":"start", pacing:"game_tick", fps, codec, engine_capture_options, capture_audio}
     Pipe->>GT: Enqueue Apply (FixedFrameRate, r.GTSyncType=1, CVars, Camera/Seq)
     GT-->>Pipe: Cross-frame WorldDeltaSeconds & HDR Ack
     Pipe->>Aud: Arm deterministic virtual clock (or Tier 3 loopback)
-    loop Every Frame (1 GameTick = 1 RHI Present)
-        GT->>GPU: Bounded GT↔RHI catch-up gate (prevents tick_delta=2)
+    loop Every Frame (game_tick Lockstep)
+        GT->>GPU: Bounded GT↔RHI catch-up gate (audits tick_delta & drops)
         GPU->>GPU: In-VRAM Zero-Copy / Readback -> Encode Frame N
-        GPU->>Aud: Step virtual clock by exact (sample_rate / fps) samples
+        GPU->>Aud: Advance rational sample accumulator (e.g. 800 @ 48kHz/60fps)
     end
     Agent->>Pipe: {"op":"wait"} / {"op":"stop"}
     Pipe->>GPU: Drain encoder ring & close video container
-    Pipe->>Aud: Flush WAV master & emit .audio.json (+ native mux if requested)
-    Pipe->>GT: Strict LIFO Restore (CVars, FixedFrameRate, Camera, Seq, HUD)
-    Pipe-->>Agent: Final telemetry JSON (frames, drops, tick_delta_mismatches, audio tier)
+    Pipe->>Aud: Flush WAV / emit .audio.json (+ native mux per audio_delivery)
+    Pipe->>GT: LIFO Restore (CVars, FixedFrameRate, Camera, Seq, HUD)
+    Pipe-->>Agent: Final telemetry JSON (host_restored, frames, drops, audio tier)
 ```
 
 ---
@@ -167,42 +182,45 @@ sequenceDiagram
 
 | Real-World Pain Point | Root Cause in Standard Recorders / Unreal | How UECapture Solves It |
 | :--- | :--- | :--- |
-| **4K Ultra / Path Tracing stutters & drops frames** | External recorders (OBS, ShadowPlay) sample wall-clock time; when the GPU renders at 12 FPS, recordings either duplicate frames or stutter. | Locks `GEngine->FixedFrameRate` + `GT ↔ RHI` 1:1 lockstep so every rendered frame is encoded cleanly at exact target CFR (`60`/`120` FPS). |
-| **`slomo` ruins game audio pitch or breaks sync** | Unreal's real-time audio mixer drains against wall-clock WASAPI buffers, causing pitched-down, choppy, or silent soundtracks. | `virtual_wasapi` intercepts Win32 WASAPI inside the process and steps audio strictly per rendered frame (`Tier 1`, normal pitch, zero cumulative drift). |
-| **UE 5.4+ mid-session `tick_delta=2` micro-skips** | Under 4K GPU saturation with `r.VSync=0` & `r.GTSyncType=0`, `r.OneFrameThreadLag=0` only waits on RenderThread, allowing RHIThread overlap where 2 GameTicks coalesce into 1 Present. | Layer-1 bounded zero-deadlock `NotifyGameTick ↔ OnPresent` catch-up gate + Layer-2 `r.GTSyncType=1` CVar guard (verified over multi-thousand-frame 4K60 runs). |
-| **DLSS Frame Gen / FSR3 capture crashes or freezes** | Streamline (`sl.interposer`) & FSR3 introduce a second active `DIRECT` queue after late mod attach, breaking naive SwapChain queue assumptions. | Runtime multi-queue cadence proof detects dual-active `DIRECT` queues safely and avoids `DXGI_ERROR_DEVICE_REMOVED` across resizes and sessions. |
-| **Dim/dark recordings on Windows HDR desktops** | Many games create `R10G10B10A2_UNORM` 10-bit SDR SwapChains while Windows HDR is enabled; blind format heuristics falsely tag them as HDR10 PQ. | Cross-checks explicit `IDXGISwapChain3::SetColorSpace1` + Unreal HDR CVars (`auto` default) with manual `--source-color-space` override. |
-| **Background capture freezes or steals focus** | Minimizing/occluding a DXGI window triggers `DXGI_STATUS_OCCLUDED` and `t.IdleWhenNotForeground`, pausing rendering. | `--launch-mode background` + `--window-mode unocclude_bottom` + `t.IdleWhenNotForeground=0` keeps rendering alive without stealing user focus. |
-| **Dirty game state left after recording or abort** | Manual console commands (`r.SetRes`, `FixedFrameRate`, HUD toggle, camera overrides) stay stuck after crashes or stops. | Strict cross-module LIFO undo stack restores all overrides automatically on stop, failure, hot-reload, or `restore-all`. |
+| **4K Ultra / Path Tracing stutters & drops frames** | External recorders (OBS, ShadowPlay) sample wall-clock time; when the GPU renders at 12 FPS, recordings duplicate frames or stutter. | Locks `GEngine->FixedFrameRate` + `--pacing game_tick` bounded `GT ↔ RHI` lockstep (`1–240 FPS`) with explicit drop & tick-delta telemetry. |
+| **`slomo` ruins game audio pitch or breaks sync** | Unreal's real-time audio mixer drains against wall-clock WASAPI buffers, causing pitched-down, choppy, or silent soundtracks. | `virtual_wasapi` steps Win32 WASAPI per rendered frame on `game_tick` (`Tier 1` on verified single-stream `AudioMixerXAudio2`, normal pitch). |
+| **UE 5.4+ mid-session `tick_delta=2` coalescing** | Under GPU saturation with `r.VSync=0` & `r.GTSyncType=0`, `r.OneFrameThreadLag=0` only waits on RenderThread, allowing RHIThread overlap where 2 GameTicks coalesce into 1 Present. | Layer-1 bounded `NotifyGameTick ↔ OnPresent` catch-up gate (in `game_tick` mode) + Layer-2 conditional `r.GTSyncType=1` CVar guard. |
+| **DLSS Frame Gen / FSR3 dual-queue capture errors** | Streamline (`sl.interposer`) & FSR3 introduce a second active `DIRECT` queue after late mod attach, breaking naive SwapChain queue assumptions. | Binds queues via creation / `ResizeBuffers` / live `Present` proof and fails explicitly with `ambiguous_multi_active_direct_queues` if ownership cannot be proven. |
+| **Dim/dark recordings on Windows HDR desktops** | Many games create `R10G10B10A2_UNORM` 10-bit SDR SwapChains while Windows HDR is enabled; blind format heuristics falsely tag them as HDR10 PQ. | Evaluates explicit `--source-color-space` → `SetColorSpace1` → engine HDR probe → format default before requesting PQ (`--preserve-hdr10`). |
+| **Background capture throttles or steals focus** | Minimizing/occluding a DXGI window triggers `DXGI_STATUS_OCCLUDED` and `t.IdleWhenNotForeground`, slowing rendering. | `--launch-mode background` + `--window-mode unocclude_bottom` + `t.IdleWhenNotForeground=0` avoids focus stealing while keeping rendering active. |
+| **Dirty game state left after recording** | Manual console commands (`r.SetRes`, `FixedFrameRate`, HUD toggle, camera overrides) stay stuck after recording stops. | LIFO undo stack restores EngineGT and Camera/Sequencer overrides on live GameThread stop or `restore-all` (reporting `host_restored` / `engine_restore_pending`). |
 
 ---
 
 ## Current Limitations & Unsolved Problems
 
-UECapture is built around **honest telemetry** rather than hiding edge cases. Please review what is **not** solved yet before deploying:
+UECapture reports **honest telemetry** instead of masking edge cases. Review what is **not** solved yet before deploying:
 
 1. **Physical GPU VRAM Capacity Ceiling**:
-   - Slow-render eliminates GPU *compute throughput (FPS)* bottlenecks, **not physical VRAM capacity limits**. If native 4K/8K textures, virtual shadow maps, Lumen, or Path Tracing G-Buffers exceed your GPU's VRAM and trigger OS paging stalls or `DXGI_ERROR_DEVICE_REMOVED`, UECapture cannot manufacture more VRAM (`--low-vram` reduces capture-side overhead, and `EngineGtController` dynamically caps `r.Streaming.PoolSize`, but the scene still must fit).
-2. **Wwise / FMOD Multi-Stream Audio & Sub-100 ms Constant Pipeline Offset**:
-   - Titles using third-party middleware (`Wwise` / `FMOD`) that open multiple concurrent audio endpoints or recreate streams mid-session cannot currently be stepped deterministically via single-stream `virtual_wasapi`. UECapture detects this automatically and downgrades honestly to **`Tier 2` / `Tier 3` (`process_loopback`)** rather than claiming `Tier 1`. (Use `--audio-max-tier tier2` or `tier3`, plus `--allow-unverified-audio-mux` if muxing is desired.)
-   - Even on verified `Tier 1` `AudioMixerXAudio2` titles (which achieve `0` cumulative drift and exact sample counts across long slow-render clips), a **constant ~70–90 ms initial mixer buffer latency offset** relative to video can remain. Native C-ABI audio provider plugins (`uecap_audio_register_provider`) for `AudioMixer`, `Wwise`, and `FMOD` are planned to eliminate both limitations.
-3. **Fast-Render (`super_realtime_mult > 1.0`) Is Video-Only**:
-   - Deterministic audio requires `super_realtime_mult <= 1.0`. Combining deterministic audio with `super_realtime_mult > 1.0` is rejected up front (`deterministic_audio_conflicts_with_super_realtime_dilation`).
-4. **Platform, Graphics API & Anti-Cheat Scope**:
-   - **Windows 10/11 x64 only** (`Windows 10 Build 20348+` / Windows 11 required for `Tier 3` WASAPI Process-Tree Loopback).
+   - Slow-render removes GPU *compute throughput (FPS)* bottlenecks, **not physical VRAM capacity limits**. If native 4K/8K textures, virtual shadow maps, Lumen, or Path Tracing G-Buffers exceed physical VRAM and cause paging stalls or `DXGI_ERROR_DEVICE_REMOVED`, UECapture cannot add VRAM (`--low-vram` and dynamic `r.Streaming.PoolSize` capping reduce capture-side footprint, but the scene still must fit).
+2. **Wwise / FMOD Multi-Stream Audio & Constant Mixer Pipeline Offset**:
+   - Titles using third-party middleware (`Wwise` / `FMOD`) with multiple concurrent streams or mid-session stream resets cannot currently be stepped cleanly through single-stream `virtual_wasapi`. Deterministic capture reports **`Tier 2`** (unverified deterministic candidate) or fails cleanly if no virtualizable stream exists; realtime capture uses **`Tier 3` (`process_loopback`)**. The public C ABI (`uecap_audio_register_provider`) is implemented, while concrete Wwise / FMOD / AudioMixer provider plugins are not yet bundled in this repository.
+   - Even on verified `Tier 1` `AudioMixerXAudio2` captures (with exact sample counts across slow-render takes), a constant initial mixer-buffer latency offset (commonly observed around ~`70–90 ms` depending on mixer configuration) can remain before dedicated native provider calibration is added.
+3. **Fast-Render (`super_realtime_mult > 1.0`) Rejects Deterministic Audio**:
+   - Deterministic audio requires `super_realtime_mult <= 1.0` (rejected up front with `deterministic_audio_conflicts_with_super_realtime_dilation`). Explicit realtime audio uses wall-clock loopback and does not match sped-up video speed, so fast-render recipes are video-only.
+4. **Platform, Graphics API, Loader & Anti-Cheat Scope**:
+   - **Windows 10/11 x64 only** (**Windows 11 / Windows Server 2022 `Build 20348+`** required for `Tier 3` Process-Tree Loopback).
    - **D3D11 and D3D12 only** (no Vulkan, OpenGL, Linux/Proton, or console support).
    - **Single-player / offline Unreal Engine titles permitting in-process mod or proxy-DLL loading** — do **not** use with online multiplayer games protected by kernel anti-cheat (EAC, BattlEye, Vanguard, etc.).
-   - On official **10-slot UE4SS `v3.0.1`** (or when loaded by a proxy DLL without a UE4SS Level-2 reflection host), UECapture runs in **`Level 1`** (DXGI SwapChain capture works; `Level 2` built-in GameThread slow-render/camera/sequencer reflection requires a 16-slot UE4SS v3 dev/experimental or v4 build, or an external GameThread driver).
+   - Official **10-slot UE4SS `v3.0.1`** runs in **`Level 1`**, and standalone proxy-DLL C loading runs at **`bridge_level = 0`** (neither provides built-in `Level 2` GameThread slow-render/camera/sequencer reflection).
 5. **Non-Engine Wall-Clock Game Timers**:
-   - Rare game-specific systems that read OS wall clocks (`QueryPerformanceCounter` / `std::chrono::steady_clock`) directly instead of Unreal's `WorldDeltaSeconds` will advance at real wall-clock speed during slow-render.
+   - Custom game logic reading OS wall clocks (`QueryPerformanceCounter` / `std::chrono::steady_clock`) directly instead of Unreal's `WorldDeltaSeconds` will advance at real wall-clock speed during slow-render.
 6. **HUD / Custom Slate Overlays**:
-   - Because UECapture records the final presented SwapChain backbuffer, `hide_hud: true` hides standard Unreal `AHUD` layers, whereas custom Slate/UMG overlays that bypass `AHUD::bShowHUD` remain visible unless toggled off in-game.
+   - Captures the final presented SwapChain backbuffer. `hide_hud: true` requires a readable standard Unreal `AHUD` (missing/unreadable `AHUD` fails start when `hide_hud: true` is requested), and custom Slate/UMG widgets bypassing `AHUD::bShowHUD` remain visible unless disabled in-game.
 
 ---
 
 ## Usage & Invocation Recipes
 
-Once the game is running with `UECapture` loaded, drive everything through `host/uecap_agent.py` (auto-discovers the active game PID/pipe, or pass `--pid <PID>` / `--pipe \\.\pipe\ue4ss_capture_<PID>`).
+> [!NOTE]
+> **Shell Quoting & Argument Order**:
+> - Inline JSON examples below require **PowerShell 7.3+ (`pwsh`)** using its default `Windows` or `Standard` native argument-passing mode. **Windows PowerShell 5.1 (`powershell.exe`) strips double quotes inside single-quoted JSON strings** when invoking `python.exe` — if you are on PowerShell 5.1, either switch to `pwsh`, escape internal quotes as `\"`, or call `pipe_rpc` from Python.
+> - Global target flags (`--pid <PID>`, `--pipe \\.\pipe\ue4ss_capture_<PID>`, `--launch-mode`, `--exe`) must appear **before** the subcommand (`doctor`, `status`, `record`, `camera-ctl`, etc.).
 
 ### 1. Health Audit & Hardware Encoder Probe
 ```powershell
@@ -211,29 +229,32 @@ python -X utf8 .\host\uecap_agent.py status
 python -X utf8 .\host\uecap_agent.py probe
 ```
 
-### 2. Flagship Slow-Render: Native 4K 60 FPS Ultra + Sample-Exact `Tier 1` Audio Mux
-Ideal for laptops or mid-range GPUs capturing heavy 4K / Lumen / Path-Traced scenes with zero dropped frames and pitch-accurate audio:
+### 2. Flagship Slow-Render: Native 4K 60 FPS Ultra + `Tier 1` Lockstep Audio Mux
+Requires active UE4SS **`Level 2`**, `--pacing game_tick`, an observed virtualizable WASAPI audio stream (e.g., `AudioMixerXAudio2`), and verified `r.OneFrameThreadLag=0` readback + per-frame binding:
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\cinematic_4k60.mp4" `
-  --fps 60 --duration 20 `
+  --pacing game_tick --fps 60 --duration 20 `
   --codec av1 --quality-mode master_uhq --cq 18 `
   --capture-audio --audio-mode deterministic --audio-delivery mux --audio-codec aac `
   --engine-opts-json '{"profile":"master_4k_native","fixed_fps":60,"hide_hud":true,"clear_camera_fade":"force_clear"}'
 ```
-> **Tip**: Pass `--no-suppress-speakers` if you want to hear live monitoring audio during capture, or `--audio-delivery wav` (default) / `--audio-delivery both` with `--audio-codec flac` (`.mkv`) for uncompressed lossless archival.
+> **Tips**:
+> - Pass `--no-suppress-speakers` to monitor live audio during capture; use `--audio-delivery wav` (default, outputs `<output>.master.wav`) or `--audio-delivery both` with `--audio-codec flac` (`.mkv`, lossless compressed) for archival.
+> - `record` waits up to ~`15×` target clip duration in wall-clock time; for ultra-long or very slow takes (e.g., `5 FPS` live → `120 FPS` output), use `start` + repeated `wait` polling instead.
 
-### 3. Fast-Render: Super-Realtime 3× Batch Video Capture (Video-Only)
-Uncaps lightweight scenes to finish a `600`-frame (`10 s @ 60 FPS`) clip in a fraction of wall-clock time:
+### 3. Fast-Render: Super-Realtime 3× Batch Video Capture (Video-Only, `Level 2`)
+Unlocks VSync and `t.MaxFPS` under `--pacing game_tick` (add `"unfocused_fps_limit":0` when running in background; effective multiplier falls back to `1.0×` if a `MovieSceneSlomoTrack` is active):
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\fast_batch_60fps.mp4" `
-  --fps 60 --max-frames 600 `
+  --pacing game_tick --fps 60 --max-frames 600 `
   --codec hevc --quality-mode turbo_ull `
-  --engine-opts-json '{"fixed_fps":60,"super_realtime":"on","super_realtime_mult":3.0,"vsync":0}'
+  --engine-opts-json '{"fixed_fps":60,"super_realtime":"on","super_realtime_mult":3.0,"vsync":0,"max_fps":0}'
 ```
 
-### 4. Real-Time Zero-Copy Gameplay Capture (HDR10 Passthrough + Process Audio)
+### 4. Real-Time Zero-Copy Gameplay Capture (HDR10 Passthrough Request + `Tier 3` Audio)
+Requests ST.2084 PQ (`BT.2020`) when the SwapChain is classified as HDR10 and a 10-bit encoder initializes (verify final `bt2020` / `smpte2084` / 10-bit pixel format in the output JSON `ffprobe` block; `Tier 3` process loopback requires Windows 11 / Server 2022 `Build 20348+`):
 ```powershell
 python -X utf8 .\host\uecap_agent.py record `
   -o ".\captures\gameplay_hdr10.mp4" `
@@ -242,61 +263,88 @@ python -X utf8 .\host\uecap_agent.py record `
   --capture-audio --audio-mode realtime --audio-delivery mux --audio-codec aac --allow-unverified-audio-mux
 ```
 
-### 5. Non-Intrusive Background Launch & Unoccluded Capture
-Launch a UE game directly in the background without stealing your active desktop focus:
+### 5. Non-Intrusive Background Launch & Capture
+Launches a UE game in background mode without activating focus (`--engine-opts-json` requires active UE4SS `Level 2`; remove `"hide_hud":true` if the game does not expose a standard readable `AHUD`):
 ```powershell
 python -X utf8 .\host\uecap_agent.py `
   --launch-mode background --exe "C:\Games\MyUE5Game\MyGame\Binaries\Win64\MyGame-Win64-Shipping.exe" `
   --mute-until-record `
   record -o ".\captures\bg_take.mp4" `
   --window-mode unocclude_bottom --restore-window `
-  --fps 60 --duration 15 --capture-audio --audio-delivery wav `
+  --pacing game_tick --fps 60 --duration 15 `
+  --capture-audio --audio-mode deterministic --audio-delivery wav `
   --engine-opts-json '{"fixed_fps":60,"hide_hud":true}'
 ```
 
-### 6. Camera Lock, Sequencer Range Clipping & Emergency State Restore
+### 6. Camera Lock, Sequencer Range Clipping & State Restoration (`Level 2`)
+- **Standalone overrides** (`camera-ctl`, `sequence-ctl`) persist until you run `restore-camera` or `restore-all`.
+- **Session-scoped overrides** (`--camera-ctl-json` object / `--sequence-ranges-json` array or object passed to `start`/`record`) automatically restore when that capture session finishes.
+
 ```powershell
-# Lock a wide tripod camera and suppress cutscene camera cuts
-python -X utf8 .\host\uecap_agent.py camera-ctl --json '{"mode":"tripod","fov":65,"disable_camera_cuts":true}'
+# Standalone: lock tripod camera (tripod automatically suppresses camera cuts;
+# for explicit anti-cut outside tripod, set "disable_camera_cuts":true in --engine-opts-json)
+python -X utf8 .\host\uecap_agent.py camera-ctl --json '{"mode":"tripod","fov":65}'
 
-# Clip transient LevelSequence playback to frames [30, 180) whenever a matching sequence starts
-python -X utf8 .\host\uecap_agent.py sequence-ctl --json '[{"pattern":"BossIntro","start_frame":30,"end_frame":180,"on_new_play":true}]'
+# Standalone: clip LevelSequence playback to [30, 180) using filter (also accepts sequence/actor_name/asset_name).
+# Matches both currently playing sequences immediately and future starts when on_new_play is true.
+python -X utf8 .\host\uecap_agent.py sequence-ctl --json '[{"filter":"BossIntro","start_frame":30,"end_frame":180,"on_new_play":true}]'
 
-# Immediately restore all camera, sequencer, CVar, resolution, and FixedFrameRate overrides (LIFO)
+# Session-scoped: apply camera & sequence overrides only for one recording session
+python -X utf8 .\host\uecap_agent.py record `
+  -o ".\captures\directed_take.mp4" --pacing game_tick --fps 60 --duration 10 `
+  --camera-ctl-json '{"mode":"tripod","fov":65}' `
+  --sequence-ranges-json '[{"filter":"BossIntro","start_frame":30,"end_frame":180,"on_new_play":true}]'
+
+# Restore EngineGT + Camera/Sequencer overrides (check host_restored / engine_restore_pending)
 python -X utf8 .\host\uecap_agent.py restore-all
+# Restore window placement or host-saved WASAPI process mute separately when used
+python -X utf8 .\host\uecap_agent.py window-ctl --mode restore
+python -X utf8 .\host\uecap_agent.py mute-process --mode restore
 ```
 
 ---
 
 ## Direct Named Pipe JSON RPC
 
-Any language (Python, C++, Rust, C#, Node.js) can control UECapture directly over the per-process Win32 Named Pipe `\\.\pipe\ue4ss_capture_<PID>` using newline-delimited UTF-8 JSON requests:
+UECapture exposes a Win32 **message-mode** Named Pipe (`PIPE_TYPE_MESSAGE`) at `\\.\pipe\ue4ss_capture_<PID>`:
+- **One connection = one request/response exchange**: connect, write one UTF-8 JSON message (`<= 64 KiB`), switch client handle to `PIPE_READMODE_MESSAGE`, read until the full message completes (looping on `ERROR_MORE_DATA`), and close the handle. Responses do **not** terminate with `\n` — do **not** use `readline()`.
+
+In Python, import `pipe_rpc` from `host/uecap_agent.py` directly:
 
 ```python
-import json
+import time
+from host.uecap_agent import pipe_rpc
 
 PIPE = r"\\.\pipe\ue4ss_capture_12345"  # Replace with target game PID
 
-def rpc(payload: dict) -> dict:
-    with open(PIPE, "r+b", buffering=0) as f:
-        f.write((json.dumps(payload) + "\n").encode("utf-8"))
-        line = f.readline()
-    return json.loads(line.decode("utf-8"))
+st = pipe_rpc(PIPE, {"op": "status"})
+assert st.get("capture_ready"), f"Plugin not ready: {st}"
 
-print(rpc({"op": "status"}))
-print(rpc({
+start = pipe_rpc(PIPE, {
     "op": "start",
     "output_path": r"C:\Captures\rpc_4k60.mp4",
     "fps": 60.0,
     "codec": "hevc",
-    "pacing": "every_present",
+    "pacing": "game_tick",
     "max_frames": 300,
     "capture_audio": True,
     "audio_mode": "deterministic",
     "audio_delivery": "wav",
-    "engine_capture_options": {"fixed_fps": 60.0, "hide_hud": True},
-}))
-print(rpc({"op": "wait", "timeout_ms": 60000}))
+    "engine_capture_options": {
+        "profile": "master_4k_native",
+        "fixed_fps": 60.0,
+        "hide_hud": True,
+    },
+}, timeout_s=60.0)
+assert start.get("ok"), f"Start failed: {start}"
+sid = start["session_id"]
+
+while True:
+    cur = pipe_rpc(PIPE, {"op": "wait", "timeout_ms": 5000}, timeout_s=15.0)
+    if cur.get("session_id") == sid and cur.get("state") in ("completed", "failed", "idle"):
+        print(cur)
+        break
+    time.sleep(0.1)
 ```
 
 Core RPC operations: `status`, `probe_encoders`, `start`, `wait`, `stop`, `window_ctl`, `camera_ctl`, `camera_status`, `sequence_ctl`, `trigger_timeline`, `restore_camera`, `restore_all`, `audio_start`, `audio_stop`, `audio_status`.
@@ -305,10 +353,10 @@ Core RPC operations: `status`, `probe_encoders`, `start`, `wait`, `stop`, `windo
 
 ## Building from Source & Verification
 
-Requires Visual Studio 2022 / 2026+ (MSVC x64 C++20 toolset), CMake, Ninja, and Python 3.10+:
+Requires Visual Studio 2022 / 2026+ (MSVC x64 C++20 toolset), **CMake `3.22+`** (uses Ninja when present, or falls back to the x64 Visual Studio generator), **x64 Python `3.10+`**, and **FFmpeg (`libx264` + `libx265`) + `ffprobe`** on `PATH` for the control/audio test suites:
 
 ```powershell
-# Build universal Release pure C++ UE4SS Mod (/MD, /W4 /WX) + test targets
+# Build universal Release pure C++ DLL (/MD, /W4 /WX) + test targets
 .\build.ps1 -Config Release
 
 # 1. Offline PE import/export, AVX2 VEX/EVEX isolation & UE4SS ABI gate
@@ -318,9 +366,9 @@ python -X utf8 .\tests\verify_pe_and_abi.py --expect-profile ue4ss_v3_msvc143_md
 .\build\bin\verify_game_thread_cpp.exe
 .\build\bin\verify_deterministic_audio_cpp.exe
 
-# 3. Host agent protocol & lifecycle control tests
+# 3. Host agent protocol & Named Pipe control suites (requires FFmpeg with libx264/libx265 + ffprobe)
 python -X utf8 .\tests\verify_host_layer1.py
-python -X utf8 .\tests\verify_capture_control.py
+python -X utf8 .\tests\verify_capture_control.py .\build\ci_control
 ```
 
 > To include your own machine-local `UE4SS.dll` binaries in `verify_pe_and_abi.py`, set `UECAP_LOCAL_UE4SS_REFS` (semicolon-separated `[label=]<path>:<expected_level>[:<expected_slots>]`) or pass `--require-ue4ss <path>:<level>[:<slots>]`.
